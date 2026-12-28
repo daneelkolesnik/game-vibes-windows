@@ -9,41 +9,35 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { spawn, execFile, execFileSync } from 'node:child_process';
+import { copyGame } from '../../lib/games.mjs';
+import { PALETTE } from '../../lib/palette.mjs';
+import { APP_DIR, HOME, RUNTIME_FILE, SHIPPED_DIR, SLUG_RE, STATE_DIR, VIBES_DIR } from '../../lib/paths.mjs';
+import { openWindow } from '../../lib/window.mjs';
 
-const OMARCHY_PATH = process.env.OMARCHY_PATH;
-if (!OMARCHY_PATH) {
-  console.error('OMARCHY_PATH is not set');
-  process.exit(1);
-}
-
-const HOME = process.env.HOME;
-const VIBES_DIR = path.join(HOME, 'Games', 'vibes');
-const SHIPPED_DIR = path.join(OMARCHY_PATH, 'default', 'games', 'vibes');
+const OMARCHY_PATH = APP_DIR;
 const STUDIO_HTML_PATH = path.join(OMARCHY_PATH, 'default', 'games', 'vibes-studio.html');
-const THEME_CURRENT_DIR = path.join(HOME, '.local', 'state', 'omarchy', 'current');
-const STATE_DIR = process.env.XDG_STATE_HOME || path.join(HOME, '.local', 'state');
-const PREFS_FILE = path.join(STATE_DIR, 'omarchy', 'game-vibes.json');
+const PREFS_FILE = path.join(STATE_DIR, 'prefs.json');
 const LOCAL_MODELS_DIR = path.join(STATE_DIR, 'omarchy', 'agent-local');
 const LOCAL_STATUS_FILE = path.join(LOCAL_MODELS_DIR, 'status.json');
 const NETWORK_MODELS_FILE = path.join(LOCAL_MODELS_DIR, 'network.json');
 let networkRefreshInFlight = null;
 let lastNetworkModels = null;     // { data, at }
-const RUNTIME_DIR = process.env.XDG_RUNTIME_DIR || path.join(STATE_DIR, 'omarchy', 'run');
-const RUNTIME_FILE = path.join(RUNTIME_DIR, 'omarchy-game-vibes.json');
-fs.mkdirSync(RUNTIME_DIR, { recursive: true, mode: 0o700 });
-const WINDOW_CLASS = 'chrome-127.0.0.1__game-vibes-Default';
-const SLUG_RE = /^[a-z0-9][a-z0-9-]*$/;
+fs.mkdirSync(STATE_DIR, { recursive: true });
+// Building games with an agent needs process handling Windows doesn't have yet
+// here (milestone 2). Until then Studio offers no agents.
+const VIBING_READY = false;
 const MODEL_RE = /^[A-Za-z0-9][A-Za-z0-9._:/@-]{0,127}$/;
 const modelCache = new Map();     // agentId -> Promise<Array<{id, label}>>
 
 fs.mkdirSync(VIBES_DIR, { recursive: true });
 
-// Parse CLI flags: --open <game> --new --agent <id> --model <id> --ready-file <path> --no-idle-exit
+// Parse CLI flags: --open <game> --new --agent <id> --model <id> --ready-file <path> --chrome <path> --no-idle-exit
 let initialGame = '';
 let initialNew = false;
 let initialAgent = '';
 let initialModel = '';
 let readyFile = '';
+let chromePath = '';
 let noIdleExit = false;
 for (let i = 2; i < process.argv.length; i++) {
   if (process.argv[i] === '--open' && process.argv[i + 1]) initialGame = process.argv[++i];
@@ -51,6 +45,7 @@ for (let i = 2; i < process.argv.length; i++) {
   else if (process.argv[i] === '--agent' && process.argv[i + 1]) initialAgent = process.argv[++i];
   else if (process.argv[i] === '--model' && process.argv[i + 1]) initialModel = process.argv[++i];
   else if (process.argv[i] === '--ready-file' && process.argv[i + 1]) readyFile = process.argv[++i];
+  else if (process.argv[i] === '--chrome' && process.argv[i + 1]) chromePath = process.argv[++i];
   else if (process.argv[i] === '--no-idle-exit') noIdleExit = true;
 }
 if (initialGame && !SLUG_RE.test(initialGame)) initialGame = '';
@@ -78,6 +73,8 @@ const activeTurns = new Map();    // key -> { proc, game, stopped }
 let idleTimer = null;
 let shuttingDown = false;
 let vibesWatcher = null;
+let gameWindow = null;            // the Chrome window, when this server opened it
+let pageSeen = false;             // whether the Studio page has connected yet
 let knownUserGames = new Set();
 
 const MIME = {
@@ -205,24 +202,6 @@ function readPinnedLocalModel() {
   }
 }
 
-function readPalette() {
-  const fallback = {
-    mode: 'dark', background: '#1a1b26', dark_background: '#13141c', darker_background: '#0e0e14',
-    lighter_background: '#24283b', selection: '#292e42', foreground: '#a9b1d6',
-    bright_foreground: '#c0caf5', dark_foreground: '#565f89', accent: '#7aa2f7',
-    muted: '#414868', red: '#f7768e', green: '#9ece6a', yellow: '#e0af68',
-    blue: '#7aa2f7', magenta: '#bb9af7', cyan: '#0db9d7', orange: '#ff9e64',
-  };
-  const out = runOmarchy('omarchy-theme-color', ['--all'], 3000);
-  if (!out) return fallback;
-  const palette = { ...fallback };
-  for (const line of out.split('\n')) {
-    const [key, value] = line.split('\t');
-    if (key && value) palette[key.trim()] = value.trim();
-  }
-  return palette;
-}
-
 const SUPPORTED_AGENTS = [
   { id: 'agy', label: 'Antigravity', bin: 'agy' },
   { id: 'claude', label: 'Claude Code', bin: 'claude' },
@@ -323,6 +302,7 @@ function hasLocalModel(network = undefined) {
 }
 
 function listAvailableAgents(includeAgent = '', includeModel = '', network = undefined) {
+  if (!VIBING_READY) return [];
   const list = [];
   for (const a of SUPPORTED_AGENTS) {
     if (!commandExists(a.bin)) continue;
@@ -522,10 +502,16 @@ function readDefaultModelForAgent(agent, models) {
   return matchOrFirst('');
 }
 
+// Windows has no O_NOFOLLOW, so a link is refused by looking before opening.
+function openRegularFile(filePath) {
+  if (!fs.lstatSync(filePath).isFile()) throw new Error('Not a regular file');
+  return fs.openSync(filePath, 'r');
+}
+
 function readFilePrefix(filePath, maxBytes = 8192) {
   let fd = null;
   try {
-    fd = fs.openSync(filePath, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK | fs.constants.O_NOFOLLOW);
+    fd = openRegularFile(filePath);
     if (!fs.fstatSync(fd).isFile()) return null;
     const buf = Buffer.allocUnsafe(maxBytes);
     const n = fs.readSync(fd, buf, 0, maxBytes, 0);
@@ -667,10 +653,7 @@ function duplicateGame(slug, targetSlug) {
   const dest = path.join(VIBES_DIR, targetSlug);
   try { fs.lstatSync(dest); return { error: `A game called ${targetSlug} already exists` }; } catch {}
   try {
-    execFileSync(path.join(OMARCHY_BIN, 'omarchy-games-vibes-copy'), [slug, targetSlug], {
-      encoding: 'utf8',
-      timeout: 10000,
-    });
+    copyGame(slug, targetSlug);
     const destDir = isContainedDir(VIBES_DIR, targetSlug);
     if (destDir) {
       const indexPath = path.join(destDir, 'index.html');
@@ -683,7 +666,7 @@ function duplicateGame(slug, targetSlug) {
     knownUserGames.add(targetSlug);
     return { ok: true, game: targetSlug };
   } catch (err) {
-    return { error: err.stderr?.trim() || err.message || 'Failed to duplicate game' };
+    return { error: err.message || 'Failed to duplicate game' };
   }
 }
 
@@ -693,7 +676,7 @@ function deleteUserGame(slug) {
   const dir = isContainedDir(VIBES_DIR, slug);
   if (!dir) return { error: 'Shipped games cannot be deleted' };
   try {
-    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5 });
     knownUserGames.delete(slug);
     sessions.delete(slug);
     snapshots.delete(slug);
@@ -708,10 +691,7 @@ function ensureEditableCopy(slug) {
   const resolved = resolveGameDir(slug);
   if (!resolved) return { error: `No game called ${slug}` };
   if (!resolved.shipped) return { dir: resolved.dir, copied: false };
-  execFileSync(path.join(OMARCHY_BIN, 'omarchy-games-vibes-copy'), [slug], {
-    encoding: 'utf8',
-    timeout: 10000,
-  });
+  copyGame(slug);
   knownUserGames.add(slug);
   return { dir: path.join(VIBES_DIR, slug), copied: true };
 }
@@ -816,27 +796,6 @@ function watchVibesRoot() {
     });
     vibesWatcher.on('error', () => {});
   } catch {}
-}
-
-// Watch Omarchy's current theme symlink for live theme switching.
-function watchTheme() {
-  let debounce = null;
-  let watcher = null;
-  const arm = () => {
-    try { watcher?.close(); } catch {}
-    if (!fs.existsSync(THEME_CURRENT_DIR)) return;
-    try {
-      watcher = fs.watch(THEME_CURRENT_DIR, { persistent: false }, () => {
-        clearTimeout(debounce);
-        debounce = setTimeout(() => {
-          broadcast({ type: 'palette', palette: readPalette() });
-          arm();
-        }, 200);
-      });
-      watcher.on('error', () => {});
-    } catch {}
-  };
-  arm();
 }
 
 function studioChildEnv() {
@@ -1169,6 +1128,7 @@ function getLocalModelWarmupRecipe(requestedModel) {
 }
 
 function startVibeTurn(targetKey, promptText, isNewGame, requestedAgent, requestedModel) {
+  if (!VIBING_READY) return { error: 'Vibe Studio does not run on Windows yet' };
   if (activeTurns.has(targetKey)) return { error: 'Agent is already running for this game' };
 
   const agent = (typeof requestedAgent === 'string' && VALID_AGENT_IDS.has(requestedAgent))
@@ -1459,56 +1419,10 @@ function stopVibeTurn(targetKey) {
   return true;
 }
 
-// Hyprland window control scoped strictly to Game Vibes's unique window class.
-// Omarchy runs Hyprland's Lua dispatcher syntax with legacy dispatcher fallback.
-function hyprctl(args, cb) {
-  execFile('hyprctl', args, { timeout: 2000 }, (err, stdout) => cb?.(err, stdout));
-}
-
-function hyprDispatch(luaExpr, legacyArgs, cb) {
-  hyprctl(['dispatch', luaExpr], err => {
-    if (!err) return cb?.(null);
-    hyprctl(['dispatch', ...legacyArgs], cb);
-  });
-}
-
-function findGameVibesAddress(cb) {
-  hyprctl(['clients', '-j'], (err, stdout) => {
-    if (err || !stdout) return cb(null);
-    try {
-      const list = JSON.parse(stdout);
-      const win = list.find(c => c.class === WINDOW_CLASS);
-      cb(win?.address || null);
-    } catch {
-      cb(null);
-    }
-  });
-}
-
-function closeGameVibesWindow(cb) {
-  findGameVibesAddress(addr => {
-    if (!addr) return cb?.(null);
-    hyprDispatch(`hl.dsp.window.close({ window = "address:${addr}" })`, ['closewindow', `address:${addr}`], cb);
-  });
-}
-
-function toggleFullscreen(cb) {
-  hyprctl(['activewindow', '-j'], (err, stdout) => {
-    if (err || !stdout) return cb?.(null);
-    try {
-      if (JSON.parse(stdout)?.class !== WINDOW_CLASS) return cb?.(null);
-    } catch {
-      return cb?.(null);
-    }
-    hyprDispatch('hl.dsp.window.fullscreen({ mode = "fullscreen" })', ['fullscreen', '0'], cb);
-  });
-}
-
-function focusGameVibesWindow(cb) {
-  findGameVibesAddress(addr => {
-    if (!addr) return cb?.(null);
-    hyprDispatch(`hl.dsp.focus({ window = "address:${addr}" })`, ['focuswindow', `address:${addr}`], cb);
-  });
+// Window control, for the window this server opened. Losing it must not take the
+// games down, so a failure is only logged.
+async function controlWindow(action) {
+  try { await gameWindow?.[action](); } catch (err) { console.error(`Window ${action}: ${err.message}`); }
 }
 
 function cleanupRuntimeFile() {
@@ -1522,16 +1436,15 @@ function armIdleExit(delayMs) {
   if (noIdleExit) return;
   clearTimeout(idleTimer);
   idleTimer = setTimeout(() => {
-    if (sseClients.size === 0) shutdown(false);
+    if (sseClients.size === 0) shutdown();
   }, delayMs);
 }
 
-function shutdown(closeWindow = false) {
+function shutdown() {
   if (shuttingDown) return;
   shuttingDown = true;
   clearTimeout(idleTimer);
   try { vibesWatcher?.close(); } catch {}
-  cleanupRuntimeFile();
 
   // Stop all running agent process groups cleanly before exiting.
   const running = [...activeTurns.values()];
@@ -1555,22 +1468,17 @@ function shutdown(closeWindow = false) {
         }, 1500).unref();
       });
 
-  const finish = () => {
-    stopAll.then(() => {
-      try { shellServer.close(); } catch {}
-      try { gamesServer.close(); } catch {}
-      process.exit(0);
-    });
-  };
-  if (closeWindow) {
-    closeGameVibesWindow(() => setTimeout(finish, 80));
-  } else {
-    finish();
-  }
+  // The runtime file goes last: until Chrome has let go of its profile, the next
+  // launch has to find this server and wait. Chrome quits with its pipe in any case.
+  const closed = Promise.race([controlWindow('close'), new Promise(resolve => setTimeout(resolve, 3000))]);
+  Promise.all([stopAll, closed]).then(() => {
+    cleanupRuntimeFile();
+    process.exit(0);
+  });
 }
 
-process.on('SIGINT', () => shutdown(false));
-process.on('SIGTERM', () => shutdown(false));
+process.on('SIGINT', shutdown);
+process.on('SIGTERM', shutdown);
 
 // ---- Shell + API server (strictly isolated from the games origin) ----------
 function verifyShellSecurity(req, { requireToken = true, requireOrigin = false } = {}) {
@@ -1618,7 +1526,11 @@ const shellServer = http.createServer(async (req, res) => {
     }
     // Reject handoff if no Studio page is connected (e.g. during post-close grace period)
     // so the launcher starts a fresh window instead of dropping the request.
+    // A page that is still loading, or reloading, is given the time to connect.
+    const patience = Date.now() + (pageSeen ? 1000 : 10000);
+    while (!shuttingDown && sseClients.size === 0 && Date.now() < patience) await new Promise(r => setTimeout(r, 50));
     if (shuttingDown || sseClients.size === 0) {
+      setTimeout(shutdown, 40);
       return sendJson(res, 409, { error: 'No active Studio window' });
     }
     try {
@@ -1629,7 +1541,7 @@ const shellServer = http.createServer(async (req, res) => {
       const model = typeof body.model === 'string' && MODEL_RE.test(body.model) ? body.model : '';
       const keepMode = Boolean(body.keepMode);
       broadcast({ type: 'open', game, newGame, agent, model, keepMode, games: listGames(), agents: listAvailableAgents(agent, model) });
-      focusGameVibesWindow();
+      if (!keepMode) controlWindow('focus');   // an agent in Studio leaves the window as it is
       return sendJson(res, 200, { ok: true });
     } catch (err) {
       return sendJson(res, 400, { error: err.message });
@@ -1649,7 +1561,7 @@ const shellServer = http.createServer(async (req, res) => {
     const hasBoot = bootNonce && safeEqual(givenBoot, bootNonce);
     if (!hasBoot && !hasCookie) {
       res.writeHead(403, { 'Content-Type': 'text/plain' });
-      return res.end('Forbidden: launch Game Vibes through omarchy-games-vibes-launch');
+      return res.end('Forbidden: launch Game Vibes through game-vibes');
     }
     const headers = {
       'Content-Type': 'text/html; charset=utf-8',
@@ -1677,7 +1589,7 @@ const shellServer = http.createServer(async (req, res) => {
       initialModel,
       agent: getDefaultAgent(),
       agents: listAvailableAgents(safeInitialAgent, initialModel, bootNetwork),
-      palette: readPalette(),
+      palette: PALETTE,
       games: listGames(),
       prefs: readPrefs(),
     };
@@ -1698,7 +1610,7 @@ const shellServer = http.createServer(async (req, res) => {
     const svgPath = path.join(resolved.dir, 'icon.svg');
     let fd;
     try {
-      fd = fs.openSync(svgPath, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK | fs.constants.O_NOFOLLOW);
+      fd = openRegularFile(svgPath);
       if (!fs.fstatSync(fd).isFile()) { fs.closeSync(fd); res.writeHead(404); return res.end(); }
     } catch {
       res.writeHead(404); return res.end();
@@ -1727,6 +1639,7 @@ const shellServer = http.createServer(async (req, res) => {
     });
     res.write(': connected\n\n');
     sseClients.add(res);
+    pageSeen = true;
     clearTimeout(idleTimer);
     req.on('close', () => {
       sseClients.delete(res);
@@ -1744,7 +1657,7 @@ const shellServer = http.createServer(async (req, res) => {
   if (req.method === 'GET' && url.pathname === '/api/state') {
     return sendJson(res, 200, {
       games: listGames(),
-      palette: readPalette(),
+      palette: PALETTE,
       agent: getDefaultAgent(),
       agents: listAvailableAgents(),
       gamesOrigin,
@@ -1829,13 +1742,13 @@ const shellServer = http.createServer(async (req, res) => {
   }
 
   if (req.method === 'POST' && url.pathname === '/api/fullscreen') {
-    toggleFullscreen();
+    controlWindow('toggleFullscreen');
     return sendJson(res, 200, { ok: true });
   }
 
   if (req.method === 'POST' && url.pathname === '/api/quit') {
     sendJson(res, 200, { ok: true });
-    setTimeout(() => shutdown(true), 40);
+    setTimeout(shutdown, 40);
     return;
   }
 
@@ -1948,6 +1861,8 @@ const gamesServer = http.createServer((req, res) => {
   try { decodedRel = decodeURIComponent(rel); } catch {
     res.writeHead(400); return res.end('Bad path');
   }
+  // On Windows a backslash separates folders too, and a colon names a drive or a stream.
+  if (/[\\:]/.test(decodedRel)) { res.writeHead(403); return res.end('Forbidden'); }
   const relParts = decodedRel.split('/');
   if (!relParts.length || relParts.some(seg => !seg || seg === '.' || seg === '..' || seg.startsWith('.'))) {
     res.writeHead(403); return res.end('Forbidden');
@@ -1974,7 +1889,7 @@ const gamesServer = http.createServer((req, res) => {
 
   let fd;
   try {
-    fd = fs.openSync(targetReal, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK | fs.constants.O_NOFOLLOW);
+    fd = openRegularFile(targetReal);
     if (!fs.fstatSync(fd).isFile()) {
       fs.closeSync(fd);
       res.writeHead(404); return res.end('Not found');
@@ -2019,7 +1934,8 @@ const GAMES_BIND_HOST = '127.0.0.2';
 await new Promise(resolve => shellServer.listen(0, '127.0.0.1', resolve));
 await new Promise((resolve, reject) => {
   const onErr = err => {
-    if (err.code === 'EADDRINUSE') {
+    // EACCES: Windows sets ranges of ports aside, for Hyper-V among others.
+    if (err.code === 'EADDRINUSE' || err.code === 'EACCES') {
       gamesServer.listen(0, GAMES_BIND_HOST, resolve);
     } else {
       reject(err);
@@ -2042,7 +1958,6 @@ setTimeout(() => { bootNonce = ''; }, 15000).unref();
 armIdleExit(30000);
 
 watchVibesRoot();
-watchTheme();
 
 // Write mode-0600 runtime descriptor atomically via exclusive staging file.
 const runtimeTmp = `${RUNTIME_FILE}.${process.pid}.${crypto.randomBytes(6).toString('hex')}`;
@@ -2060,3 +1975,4 @@ if (readyFile === '-' || readyFile === '/dev/stdout') {
 } else if (readyFile) {
   try { fs.writeFileSync(readyFile, readyLine); } catch {}
 }
+if (chromePath) gameWindow = openWindow(chromePath, bootUrl);
