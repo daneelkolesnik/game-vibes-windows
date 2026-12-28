@@ -8,17 +8,19 @@ description: >
 
 A game is one file, `~/Games/vibes/<name>/index.html` (unless the user asked for it somewhere else): three.js from the `../three.min.js` Game Vibes keeps beside the games, everything else written in the file — shapes from three.js geometry, sound synthesized with Web Audio, text in HTML over the canvas. It's listed in Game Vibes, one launcher for every game made this way, and opens in the desktop's current theme, plays from the keyboard (and the mouse, where that's natural), and keeps its best score.
 
-Every game starts from `template.html` beside this file: a complete, working game (dodge the falling blocks) with what every game needs already done — title screen, pause on Esc, game over, restart, help, sound, a saved best score, a fixed-step loop that survives slow frames, seeded randomness, mouse picking, a camera fit, and lights that show the theme's colours true. You replace the game inside it, not the frame around it. Below, `SKILL_DIR` is the directory you read this file from (such as `~/.agents/skills/omarchy-make-game`).
+Every game starts from `template.html` beside this file: a complete, working game (dodge the falling blocks) with what every game needs already done — title screen, pause on Esc, game over, restart, help, sound, a saved best score, a fixed-step loop that survives slow frames, seeded randomness, mouse picking, a camera fit, and lights that show the theme's colours true. You replace the game inside it, not the frame around it. Below, `SKILL_DIR` is the directory you read this file from.
+
+This is Game Vibes on Windows. The commands below are for Git Bash, and `~/Games/vibes` is `%USERPROFILE%\Games\vibes`. A game made here must also run on Omarchy, unchanged: refer to files in exactly the case they are named, since Linux tells `Icon.svg` from `icon.svg`.
 
 ## Keeping on with a game in Game Vibes
 
 A game in `~/Games/vibes/<name>` is the user's own: change it where it is. A game that isn't there is one Omarchy ships, read-only in `$OMARCHY_PATH/default/games/vibes`, so copy it first and change the copy, which takes its place in Game Vibes:
 
 ```bash
-omarchy-games-vibes-copy <game>
+game-vibes copy <game>
 ```
 
-Give a second name (`omarchy-games-vibes-copy <game> <new-name>`) only when the user wants a variant beside the original, of a shipped game or their own, and then give it its own `NAME`, `<title>` and title screen so its saved scores and its tile are its own. Either way, skip to the step the change needs: the game section for a new rule, step 3 for polish, and always step 4 to check it and step 5 to open it. These games are already built on the template.
+Give a second name (`game-vibes copy <game> <new-name>`) only when the user wants a variant beside the original, of a shipped game or their own, and then give it its own `NAME`, `<title>` and title screen so its saved scores and its tile are its own. Either way, skip to the step the change needs: the game section for a new rule, step 3 for polish, and always step 4 to check it and step 5 to open it. These games are already built on the template.
 
 ## 1. Settle the game
 
@@ -73,12 +75,12 @@ Done is a playable game with most of these in place, each checked once. Don't tu
 
 ## 4. Check it, then look at it
 
-`omarchy agent look page` renders the page headless in real time on the GPU, presses keys as a player would, and prints a screenshot and the page's console errors. Fix every error first. Then look at a round in progress, pressing keys that exercise the game's main mechanic, and at the same round in a light theme:
+`game-vibes look` renders the page headless in real time on the GPU, presses keys as a player would, and prints a screenshot and the page's console errors. Fix every error first. Then look at a round in progress, pressing keys that exercise the game's main mechanic, and at the same round in a light theme:
 
 ```bash
-omarchy agent look page ~/Games/vibes/<name>/index.html#seed=1 --keys "Space ArrowLeft ArrowLeft" --after 3000
-omarchy agent look page ~/Games/vibes/<name>/index.html#seed=1 --keys "Space ArrowLeft ArrowLeft" --after 8000
-omarchy agent look page ~/Games/vibes/<name>/index.html#seed=1 --keys "Space ArrowLeft" --theme catppuccin-latte
+game-vibes look ~/Games/vibes/<name>/index.html#seed=1 --keys "Space ArrowLeft ArrowLeft" --after 3000
+game-vibes look ~/Games/vibes/<name>/index.html#seed=1 --keys "Space ArrowLeft ArrowLeft" --after 8000
+game-vibes look ~/Games/vibes/<name>/index.html#seed=1 --keys "Space ArrowLeft" --theme catppuccin-latte
 ```
 
 `#seed=1` plays the same round every time, so a change you made is what changed. In a game that runs on its own, the world should have moved between the first two shots, and the score risen if your keys did what scores; in a turn-based one, the shots should show the moves your keys made. If the round is already over, or nothing changed, find out why before adding anything else. Without `--theme` a game shows in the template's stand-in colours.
@@ -88,7 +90,7 @@ Keys go a quarter of a second apart. To steer, put a wait between them, `+600` f
 Then check the way back, from the list as a player comes in, mid-round: start a round, pause it, and leave. The shot must show the Game Vibes list, not the game.
 
 ```bash
-omarchy agent look page "$(omarchy-games-vibes-launch --url <name>)" --keys "Space Escape KeyQ" --after 1500
+game-vibes look "$(game-vibes --url <name>)" --keys "Space Escape KeyQ" --after 1500
 ```
 
 Open every screenshot with your tool for viewing images; reading the path is not looking. For each, write one line answering each of these, then fix every no and look again:
@@ -100,45 +102,32 @@ Open every screenshot with your tool for viewing images; reading the path is not
 
 Look at your losing and winning moments too: make one happen at once in a scratch copy (a mine under the first reveal, a nearly cleared board) and look at that. Keep the copy in the game's own folder, as `~/Games/vibes/<name>/scratch.html`, where it still finds `../three.min.js` and Game Vibes doesn't list it, and delete it when done; a folder of its own in `~/Games/vibes` would show up in the list as another game.
 
-When a fixed key sequence isn't enough, play it step by step with `playwright-cli`: one headless Chrome session that stays open between commands, so you can press, click, read the game's state and look again. It writes its screenshots and logs under `.playwright-cli/` in the current directory, and opens local files only when told to:
-
-```bash
-cd ~/Games/vibes/<name>
-PLAYWRIGHT_MCP_ALLOW_UNRESTRICTED_FILE_ACCESS=1 playwright-cli open "file://$PWD/index.html#seed=1"
-playwright-cli press Space                # keydown / keyup <key> hold a key
-playwright-cli click <ref>                # refs come from playwright-cli snapshot
-playwright-cli eval "() => document.querySelector('#score').textContent"
-playwright-cli screenshot --filename=shot.png
-playwright-cli console error              # console errors and uncaught exceptions
-playwright-cli reload                     # after editing the file
-playwright-cli close
-```
-
-Delete `.playwright-cli/` when you're done. Either way, check it yourself; the user sees the game once, when it's done (step 5).
+Check it yourself; the user sees the game once, when it's done (step 5).
 
 ## 5. Give it an icon and open it in Game Vibes
 
 Write `~/Games/vibes/<name>/icon.svg`: a 256×256 square with a rounded tile filling it (`rx="56"`) in one strong colour, and on it one bold, simple picture of the game in a contrasting colour — a snake's coil, a chess knight, a flag on a mine — from a few flat shapes. No text, no tiny detail, no more than three colours: it has to read small in the Game Vibes list. Render it and look at it, large and small:
 
 ```bash
-magick -background none ~/Games/vibes/<name>/icon.svg -resize 256x256 /tmp/<name>-icon.png
-magick /tmp/<name>-icon.png -resize 32x32 /tmp/<name>-icon-32.png
+game-vibes look ~/Games/vibes/<name>/icon.svg --size 256x256 --after 0
+game-vibes look ~/Games/vibes/<name>/icon.svg --size 32x32 --after 0
 ```
 
 When it's done, open it for the user in Game Vibes, which lists it by its `<title>` and icon and opens straight into it:
 
 ```bash
-omarchy-games-vibes-launch <name>
+game-vibes <name>
 ```
 
-Do this once, at the end, not while checking (skip it when `OMARCHY_GAME_VIBES_STUDIO=1`, since Game Vibes Studio is already open and loads new games automatically). Game Vibes refreshes its list each time it opens, so later edits and a changed title need nothing more. Tell the user the game is open, that it's in Game Vibes in the app launcher (Super + Space), where the file is, and the controls.
+Do this once, at the end, not while checking (skip it when `OMARCHY_GAME_VIBES_STUDIO=1`, since Game Vibes Studio is already open and loads new games automatically). Game Vibes refreshes its list each time it opens, so later edits and a changed title need nothing more. Tell the user the game is open, that it's listed in Game Vibes, where the file is, and the controls.
 
 ## Sharing a game
 
-A game is shared as a git repository with its `index.html` and `icon.svg` at the root, named `omarchy-<name>-game` so it installs as `<name>`. When the user asks to share one, run `git init` in `~/Games/vibes/<name>`, commit those files, and push to the remote they give. Anyone on Omarchy then installs it from the menu (Install > Gaming > Game Vibes) or with:
+A game is shared as a git repository with its `index.html` and `icon.svg` at the root, named `omarchy-<name>-game` so it installs as `<name>`. When the user asks to share one, run `git init` in `~/Games/vibes/<name>`, commit those files, and push to the remote they give. Anyone then installs it, on Omarchy and on Windows, with:
 
 ```bash
-omarchy games vibes install <git-repo-url>
+omarchy games vibes install <git-repo-url>   # Omarchy
+game-vibes install <git-repo-url>            # Windows
 ```
 
 ## three.js and the page

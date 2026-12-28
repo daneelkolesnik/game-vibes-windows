@@ -8,24 +8,16 @@ import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { spawn, execFile, execFileSync } from 'node:child_process';
+import { execFile } from 'node:child_process';
+import { findAgent, startAgent, stopAgent } from '../../lib/agents.mjs';
 import { copyGame } from '../../lib/games.mjs';
 import { PALETTE } from '../../lib/palette.mjs';
 import { APP_DIR, HOME, RUNTIME_FILE, SHIPPED_DIR, SLUG_RE, STATE_DIR, VIBES_DIR } from '../../lib/paths.mjs';
 import { openWindow } from '../../lib/window.mjs';
 
-const OMARCHY_PATH = APP_DIR;
-const STUDIO_HTML_PATH = path.join(OMARCHY_PATH, 'default', 'games', 'vibes-studio.html');
+const STUDIO_HTML_PATH = path.join(APP_DIR, 'default', 'games', 'vibes-studio.html');
 const PREFS_FILE = path.join(STATE_DIR, 'prefs.json');
-const LOCAL_MODELS_DIR = path.join(STATE_DIR, 'omarchy', 'agent-local');
-const LOCAL_STATUS_FILE = path.join(LOCAL_MODELS_DIR, 'status.json');
-const NETWORK_MODELS_FILE = path.join(LOCAL_MODELS_DIR, 'network.json');
-let networkRefreshInFlight = null;
-let lastNetworkModels = null;     // { data, at }
 fs.mkdirSync(STATE_DIR, { recursive: true });
-// Building games with an agent needs process handling Windows doesn't have yet
-// here (milestone 2). Until then Studio offers no agents.
-const VIBING_READY = false;
 const MODEL_RE = /^[A-Za-z0-9][A-Za-z0-9._:/@-]{0,127}$/;
 const modelCache = new Map();     // agentId -> Promise<Array<{id, label}>>
 
@@ -146,62 +138,6 @@ function sendJson(res, status, data, extraHeaders = {}) {
   res.end(body);
 }
 
-const OMARCHY_BIN = path.join(OMARCHY_PATH, 'bin');
-
-function runOmarchy(cmd, args = [], timeout = 2000) {
-  try {
-    return execFileSync(path.join(OMARCHY_BIN, cmd), args, { encoding: 'utf8', timeout }).trim();
-  } catch {
-    return '';
-  }
-}
-
-function readLocalModelsStatus({ live = false } = {}) {
-  const fromFile = () => {
-    try { return JSON.parse(fs.readFileSync(LOCAL_STATUS_FILE, 'utf8')); } catch { return null; }
-  };
-  const fromCli = () => {
-    const out = runOmarchy('omarchy-models', ['status', '--json']);
-    try { return out ? JSON.parse(out) : null; } catch { return null; }
-  };
-  return live ? (fromCli() || fromFile()) : (fromFile() || fromCli());
-}
-
-function rememberNetworkModels(parsed) {
-  lastNetworkModels = { data: parsed || null, at: Math.max(Date.now(), Number(parsed?.updated_ms) || 0) };
-  return lastNetworkModels.data;
-}
-
-function readCachedNetworkModels() {
-  let file = null;
-  try { file = JSON.parse(fs.readFileSync(NETWORK_MODELS_FILE, 'utf8')); } catch {}
-  const fileAt = Number(file?.updated_ms) || 0;
-  if (lastNetworkModels && (!file || lastNetworkModels.at >= fileAt)) return lastNetworkModels;
-  return file ? { data: file, at: fileAt } : null;
-}
-
-function fetchNetworkModelsStatus() {
-  if (!networkRefreshInFlight) {
-    networkRefreshInFlight = new Promise(resolve => {
-      execFile(path.join(OMARCHY_BIN, 'omarchy-models'), ['network', '--json'], { timeout: 6000 }, (err, stdout) => {
-        if (!err && stdout) {
-          try { return resolve(rememberNetworkModels(JSON.parse(stdout))); } catch {}
-        }
-        resolve(rememberNetworkModels(readCachedNetworkModels()?.data || null));
-      });
-    }).finally(() => { networkRefreshInFlight = null; });
-  }
-  return networkRefreshInFlight;
-}
-
-function readPinnedLocalModel() {
-  try {
-    return fs.readFileSync(path.join(HOME, '.config', 'omarchy', 'defaults', 'local-model'), 'utf8').trim();
-  } catch {
-    return '';
-  }
-}
-
 const SUPPORTED_AGENTS = [
   { id: 'agy', label: 'Antigravity', bin: 'agy' },
   { id: 'claude', label: 'Claude Code', bin: 'claude' },
@@ -209,7 +145,7 @@ const SUPPORTED_AGENTS = [
   { id: 'opencode', label: 'OpenCode', bin: 'opencode' },
   { id: 'pi', label: 'Pi', bin: 'pi' },
 ];
-const VALID_AGENT_IDS = new Set([...SUPPORTED_AGENTS.map(a => a.id), 'local']);
+const VALID_AGENT_IDS = new Set(SUPPORTED_AGENTS.map(a => a.id));
 
 // Environment variables Pi recognizes as provider credentials.
 const PI_PROVIDER_ENV_VARS = [
@@ -225,17 +161,6 @@ const PI_PROVIDER_ENV_VARS = [
   'TYPESAFE_API_KEY', 'QWEN_TOKEN_PLAN_TEAM_API_KEY',
   'AWS_ACCESS_KEY_ID', 'AWS_BEARER_TOKEN_BEDROCK',
 ];
-
-function commandExists(bin) {
-  for (const dir of String(process.env.PATH || '').split(path.delimiter)) {
-    if (!dir) continue;
-    try {
-      fs.accessSync(path.join(dir, bin), fs.constants.X_OK);
-      return true;
-    } catch {}
-  }
-  return false;
-}
 
 function getPiAgentDir() {
   return process.env.PI_CODING_AGENT_DIR || path.join(HOME, '.pi', 'agent');
@@ -259,83 +184,30 @@ function hasPiConfigured() {
   return false;
 }
 
-function extractLocalTextModels(status) {
-  return Object.entries(status?.models || {})
-    .filter(([id, info]) =>
-      MODEL_RE.test(id) &&
-      (!info?.kind || info.kind === 'text') &&
-      info?.unit !== 'installing' &&
-      info?.unit !== 'removing'
-    )
-    .map(([id, info]) => ({
-      id,
-      label: (typeof info?.name === 'string' && info.name.trim()) || id,
-      running: `${info?.unit || ''}/${info?.sub_state || ''}` === 'active/running',
-    }));
+function listAvailableAgents() {
+  return SUPPORTED_AGENTS
+    .filter(a => findAgent(a.bin) && (a.id !== 'pi' || hasPiConfigured()))
+    .map(({ id, label }) => ({ id, label }));
 }
 
-function extractNetworkTextModels(network) {
-  return Object.entries(network?.models || {})
-    .filter(([id, info]) =>
-      MODEL_RE.test(id) &&
-      id.includes('/') &&
-      (!info?.kind || info.kind === 'text') &&
-      info?.paired === true &&
-      info?.unit === 'active' &&
-      !info?.offline
-    )
-    .map(([id, info]) => {
-      const host = String(info?.host || id.split('/')[0] || '').trim();
-      const name = String(info?.name || info?.recipe || id.split('/')[1] || id).trim();
-      return { id, label: host ? `${name} (${host})` : name, running: true };
-    });
+function getDefaultAgent() {
+  const agents = listAvailableAgents();
+  return (agents.find(a => a.id === 'claude') || agents[0])?.id || '';
 }
 
-function readLocalTextModels(network = undefined, status = undefined) {
-  const local = extractLocalTextModels(status === undefined ? readLocalModelsStatus() : status);
-  const net = extractNetworkTextModels(network === undefined ? readCachedNetworkModels()?.data : network);
-  return [...local, ...net];
+// Output of an agent's command, like its list of models, or '' when it fails.
+function runAgent(bin, args, timeout) {
+  const agent = findAgent(bin);
+  if (!agent) return Promise.resolve('');
+  return new Promise(resolve => {
+    execFile(agent.cmd, [...agent.args, ...args], { timeout, windowsHide: true }, (err, stdout) => resolve(err ? '' : stdout));
+  });
 }
-
-function hasLocalModel(network = undefined) {
-  return readLocalTextModels(network).length > 0;
-}
-
-function listAvailableAgents(includeAgent = '', includeModel = '', network = undefined) {
-  if (!VIBING_READY) return [];
-  const list = [];
-  for (const a of SUPPORTED_AGENTS) {
-    if (!commandExists(a.bin)) continue;
-    if (a.id === 'pi' && !hasPiConfigured()) continue;
-    list.push({ id: a.id, label: a.label });
-  }
-  if (commandExists('pi') && (hasLocalModel(network) || (includeAgent === 'local' && Boolean(includeModel)))) {
-    list.push({ id: 'local', label: 'Local Model' });
-  }
-  return list;
-}
-
-const getAccountHome = agent => runOmarchy('omarchy-agent-account-home', [agent]);
-const getDefaultAgent = () => runOmarchy('omarchy-default-agent');
 
 function fetchModelsForAgent(agent) {
   if (agent === 'pi' && !hasPiConfigured()) {
     modelCache.delete('pi');
     return Promise.resolve([]);
-  }
-  if (agent === 'local') {
-    const cached = readCachedNetworkModels();
-    if (cached) {
-      if (Date.now() - cached.at > 20000) {
-        const key = net => JSON.stringify(extractNetworkTextModels(net).map(({ id, label }) => [id, label]));
-        const before = key(cached.data);
-        fetchNetworkModelsStatus().then(fresh => {
-          if (key(fresh) !== before) broadcast({ type: 'models:changed', agent: 'local' });
-        }).catch(() => {});
-      }
-      return Promise.resolve(readLocalTextModels(cached.data));
-    }
-    return fetchNetworkModelsStatus().then(network => readLocalTextModels(network));
   }
   if (modelCache.has(agent)) return modelCache.get(agent);
 
@@ -350,33 +222,29 @@ function fetchModelsForAgent(agent) {
     }
 
     if (agent === 'agy') {
-      return await new Promise(resolve => {
-        execFile('agy', ['models'], { timeout: 8000 }, (err, stdout) => {
-          if (err || !stdout) return resolve([]);
-          // Group thinking-level variants ("Model (Low|Medium|High|XHigh|Max)") into
-          // one clean model entry, keeping each model's default (first non-low) variant.
-          const EFFORT_RE = /\s*\((Low|Medium|High|XHigh|Max)\)\s*$/i;
-          const byBase = new Map();
-          for (const line of stdout.split('\n')) {
-            const match = line.trim().match(/^(\S+)(?:\t+|\s{2,})(.+)$/);
-            if (!match) continue;
-            const id = match[1].trim();
-            const rawLabel = match[2].trim();
-            if (!MODEL_RE.test(id)) continue;
-            const effort = (rawLabel.match(EFFORT_RE)?.[1] || '').toLowerCase();
-            const label = rawLabel.replace(EFFORT_RE, '').trim();
-            const existing = byBase.get(label);
-            if (!existing || (existing.effort === 'low' && effort !== 'low')) {
-              byBase.set(label, { id, label, effort });
-            }
-          }
-          resolve([...byBase.values()].map(({ id, label }) => ({ id, label })));
-        });
-      });
+      const stdout = await runAgent('agy', ['models'], 8000);
+      // Group thinking-level variants ("Model (Low|Medium|High|XHigh|Max)") into
+      // one clean model entry, keeping each model's default (first non-low) variant.
+      const EFFORT_RE = /\s*\((Low|Medium|High|XHigh|Max)\)\s*$/i;
+      const byBase = new Map();
+      for (const line of stdout.split('\n')) {
+        const match = line.trim().match(/^(\S+)(?:\t+|\s{2,})(.+)$/);
+        if (!match) continue;
+        const id = match[1].trim();
+        const rawLabel = match[2].trim();
+        if (!MODEL_RE.test(id)) continue;
+        const effort = (rawLabel.match(EFFORT_RE)?.[1] || '').toLowerCase();
+        const label = rawLabel.replace(EFFORT_RE, '').trim();
+        const existing = byBase.get(label);
+        if (!existing || (existing.effort === 'low' && effort !== 'low')) {
+          byBase.set(label, { id, label, effort });
+        }
+      }
+      return [...byBase.values()].map(({ id, label }) => ({ id, label }));
     }
 
     if (agent === 'codex') {
-      const codexHome = getAccountHome('codex') || path.join(HOME, '.codex');
+      const codexHome = process.env.CODEX_HOME || path.join(HOME, '.codex');
       const cachePath = path.join(codexHome, 'models_cache.json');
       try {
         const data = JSON.parse(fs.readFileSync(cachePath, 'utf8'));
@@ -392,44 +260,36 @@ function fetchModelsForAgent(agent) {
     }
 
     if (agent === 'opencode') {
-      return await new Promise(resolve => {
-        execFile('opencode', ['models'], { timeout: 5000 }, (err, stdout) => {
-          if (err || !stdout) return resolve([]);
-          const models = [];
-          for (const raw of stdout.split('\n')) {
-            const id = raw.trim();
-            if (MODEL_RE.test(id)) models.push({ id, label: id });
-          }
-          resolve(models);
-        });
-      });
+      const stdout = await runAgent('opencode', ['models'], 5000);
+      const models = [];
+      for (const raw of stdout.split('\n')) {
+        const id = raw.trim();
+        if (MODEL_RE.test(id)) models.push({ id, label: id });
+      }
+      return models;
     }
 
     if (agent === 'pi') {
       if (!hasPiConfigured()) return [];
-      return await new Promise(resolve => {
-        execFile('pi', ['--list-models'], { timeout: 5000 }, (err, stdout) => {
-          if (err || !stdout) return resolve([]);
-          const models = [];
-          const seen = new Set();
-          let inTable = false;
-          for (const raw of stdout.split('\n')) {
-            const line = raw.trim();
-            if (!line) continue;
-            if (!inTable) {
-              if (/^provider\s+model\b/i.test(line)) inTable = true;
-              continue;
-            }
-            const cols = line.split(/\s+/);
-            if (cols.length < 2) continue;
-            const id = `${cols[0]}/${cols[1]}`;
-            if (!MODEL_RE.test(id) || seen.has(id)) continue;
-            seen.add(id);
-            models.push({ id, label: id });
-          }
-          resolve(models);
-        });
-      });
+      const stdout = await runAgent('pi', ['--list-models'], 5000);
+      const models = [];
+      const seen = new Set();
+      let inTable = false;
+      for (const raw of stdout.split('\n')) {
+        const line = raw.trim();
+        if (!line) continue;
+        if (!inTable) {
+          if (/^provider\s+model\b/i.test(line)) inTable = true;
+          continue;
+        }
+        const cols = line.split(/\s+/);
+        if (cols.length < 2) continue;
+        const id = `${cols[0]}/${cols[1]}`;
+        if (!MODEL_RE.test(id) || seen.has(id)) continue;
+        seen.add(id);
+        models.push({ id, label: id });
+      }
+      return models;
     }
 
     return [];
@@ -453,7 +313,7 @@ function readDefaultModelForAgent(agent, models) {
   };
 
   if (agent === 'claude') {
-    const claudeDir = getAccountHome('claude') || path.join(HOME, '.claude');
+    const claudeDir = process.env.CLAUDE_CONFIG_DIR || path.join(HOME, '.claude');
     try {
       const settings = JSON.parse(fs.readFileSync(path.join(claudeDir, 'settings.json'), 'utf8'));
       if (settings?.model) return matchOrFirst(String(settings.model));
@@ -462,7 +322,7 @@ function readDefaultModelForAgent(agent, models) {
   }
 
   if (agent === 'codex') {
-    const codexHome = getAccountHome('codex') || path.join(HOME, '.codex');
+    const codexHome = process.env.CODEX_HOME || path.join(HOME, '.codex');
     try {
       const toml = fs.readFileSync(path.join(codexHome, 'config.toml'), 'utf8');
       const m = toml.match(/^\s*model\s*=\s*"([^"]+)"/m);
@@ -488,15 +348,6 @@ function readDefaultModelForAgent(agent, models) {
       if (model) return matchOrFirst(model);
     } catch {}
     return matchOrFirst('');
-  }
-
-  if (agent === 'local') {
-    const pinned = readPinnedLocalModel();
-    if (pinned && models.some(m => m.id === pinned)) return pinned;
-    const running = models.find(m => m.running);
-    if (running) return running.id;
-    const last = readLocalModelsStatus()?.last || '';
-    return matchOrFirst(last);
   }
 
   return matchOrFirst('');
@@ -799,23 +650,21 @@ function watchVibesRoot() {
 }
 
 function studioChildEnv() {
-  return {
+  const env = {
     ...process.env,
-    OMARCHY_PATH,
+    OMARCHY_PATH: APP_DIR,   // where the omarchy-make-game skill finds three.js
     OMARCHY_GAME_VIBES_STUDIO: '1',
-    PATH: `${OMARCHY_BIN}${path.delimiter}${process.env.PATH || ''}`,
   };
+  // Windows spells it Path, and an object can hold both.
+  for (const key of Object.keys(env)) if (key.toUpperCase() === 'PATH') delete env[key];
+  env.PATH = `${path.join(APP_DIR, 'bin')}${path.delimiter}${process.env.PATH || ''}`;
+  return env;
 }
 
 // Build agent command and parse normalized streaming events across Omarchy's agents.
 function buildAgentCommand(agent, prompt, sessionId, model) {
   const env = studioChildEnv();
   const safeModel = (typeof model === 'string' && MODEL_RE.test(model)) ? model : '';
-
-  const applyAccountHome = (name, envVar) => {
-    const home = getAccountHome(name);
-    if (home) env[envVar] = home;
-  };
 
   if (agent === 'agy') {
     const args = ['--dangerously-skip-permissions', '--print', prompt, '--output-format', 'stream-json'];
@@ -824,15 +673,13 @@ function buildAgentCommand(agent, prompt, sessionId, model) {
     return { cmd: 'agy', args, env, format: 'agy' };
   }
   if (agent === 'claude') {
-    applyAccountHome('claude', 'CLAUDE_CONFIG_DIR');
     const args = ['--permission-mode', 'auto', '--print', '--output-format', 'stream-json', '--verbose', '--include-partial-messages'];
     if (safeModel) args.push('--model', safeModel);
     if (sessionId) args.push('--resume', sessionId);
-    args.push('--', prompt);
-    return { cmd: 'claude', args, env, format: 'claude' };
+    // The prompt goes in through stdin: a command line on Windows ends at 32,767 characters.
+    return { cmd: 'claude', args, input: prompt, env, format: 'claude' };
   }
   if (agent === 'codex') {
-    applyAccountHome('codex', 'CODEX_HOME');
     const args = ['exec', '--dangerously-bypass-approvals-and-sandbox', '--json'];
     if (safeModel) args.push('--model', safeModel);
     if (sessionId) args.push('resume', sessionId);
@@ -846,18 +693,10 @@ function buildAgentCommand(agent, prompt, sessionId, model) {
     args.push(prompt);
     return { cmd: 'opencode', args, env, format: 'opencode' };
   }
-  if (agent === 'pi' || agent === 'local') {
+  if (agent === 'pi') {
     const args = ['--print', '--mode', 'json'];
     if (sessionId) args.push('--session', sessionId);
-    if (agent === 'local') {
-      const target = resolveLocalModelTarget(safeModel);
-      const out = runOmarchy('omarchy-models', target ? ['overlay', 'pi', target] : ['overlay', 'pi'], 6000);
-      const overlay = out ? out.split('\n') : [];
-      if (overlay.length !== 3) return null;
-      args.push('--extension', overlay[0], '--provider', overlay[1], '--model', overlay[2]);
-    } else if (safeModel) {
-      args.push('--model', safeModel);
-    }
+    if (safeModel) args.push('--model', safeModel);
     args.push(prompt);
     return { cmd: 'pi', args, env, format: 'pi' };
   }
@@ -865,12 +704,12 @@ function buildAgentCommand(agent, prompt, sessionId, model) {
 }
 
 function buildGamePrompt(slug, userPrompt, isFirstTurn, isNewGame) {
-  const skillPath = path.join(OMARCHY_PATH, 'default', 'agents', 'skills', 'omarchy-make-game', 'SKILL.md');
+  const skillPath = path.join(APP_DIR, 'default', 'agents', 'skills', 'omarchy-make-game', 'SKILL.md');
   if (isNewGame) {
     if (!isFirstTurn) return userPrompt;
     return [
-      `Create a new Game Vibes game in ~/Games/vibes/<slug>/index.html (and icon.svg) following ${skillPath}.`,
-      `IMPORTANT: You are running inside Game Vibes Studio. It is already open and automatically loads new games from ~/Games/vibes — NEVER run omarchy-games-vibes-launch or open any browser window.`,
+      `Create a new Game Vibes game in ${path.join(VIBES_DIR, '<slug>', 'index.html')} (and icon.svg) following ${skillPath}.`,
+      `IMPORTANT: You are running inside Game Vibes Studio. It is already open and automatically loads new games from ${VIBES_DIR} — NEVER run game-vibes launch or open any browser window.`,
       `Share brief 1-line progress notes as you work so the player can follow along, and keep your final reply concise (1-3 sentences describing what you built and the controls).`,
       ``,
       `User request: ${userPrompt}`,
@@ -880,7 +719,7 @@ function buildGamePrompt(slug, userPrompt, isFirstTurn, isNewGame) {
   return [
     `You are live-editing the Game Vibes game "${slug}" in ${path.join(VIBES_DIR, slug)} (main file: index.html).`,
     `Follow the omarchy-make-game conventions in ${skillPath}: keep the frame (pause/Esc/Q/theme PALETTE) intact and edit index.html in place.`,
-    `IMPORTANT: You are running inside Game Vibes Studio. The game is already open beside you and hot-reloads automatically as soon as you save — NEVER run omarchy-games-vibes-launch or open any browser window.`,
+    `IMPORTANT: You are running inside Game Vibes Studio. The game is already open beside you and hot-reloads automatically as soon as you save — NEVER run game-vibes launch or open any browser window.`,
     `Share brief 1-line progress notes as you work, and keep your final response short (1-3 sentences summarizing what changed).`,
     ``,
     `Requested change: ${userPrompt}`,
@@ -901,8 +740,7 @@ function formatToolStatus(name, input) {
   if (tool.includes('bash') || tool.includes('command') || tool.includes('shell') || hasWord(/(^|[^a-z])exec($|[^a-z])/)) {
     const cmd = String(input?.command || input?.cmd || input?.CommandLine || '').trim();
     const summary = String(input?.toolSummary || input?.description || '').replace(/\s+/g, ' ').trim();
-    if (cmd.includes('look page')) return 'Checking game in browser';
-    if (cmd.includes('magick')) return 'Rendering icon preview';
+    if (cmd.includes('game-vibes look')) return cmd.includes('icon.svg') ? 'Rendering icon preview' : 'Checking game in browser';
     if (cmd.includes('cp ') && cmd.includes('template.html')) return 'Starting from template';
     if (summary) return summary.slice(0, 48);
     return 'Running check';
@@ -1107,35 +945,14 @@ function parseAgentLine(format, line, ctx) {
   }
 }
 
-function resolveLocalModelTarget(requestedModel, status = undefined) {
-  const safe = (typeof requestedModel === 'string' && MODEL_RE.test(requestedModel)) ? requestedModel : '';
-  if (safe) return safe;
-  const pinned = readPinnedLocalModel();
-  if (pinned) return pinned;
-  const st = status === undefined ? readLocalModelsStatus() : status;
-  if (st?.last && st?.models?.[st.last]) return st.last;
-  const models = readLocalTextModels(undefined, st);
-  return models.find(m => m.running)?.id || models[0]?.id || '';
-}
-
-function getLocalModelWarmupRecipe(requestedModel) {
-  const status = readLocalModelsStatus({ live: true });
-  const target = resolveLocalModelTarget(requestedModel, status);
-  if (!target || target.includes('/')) return null; // paired machines start their own models
-  const info = status?.models?.[target];
-  if (!info) return null;
-  return `${info.unit || ''}/${info.sub_state || ''}` === 'active/running' ? null : target;
-}
-
 function startVibeTurn(targetKey, promptText, isNewGame, requestedAgent, requestedModel) {
-  if (!VIBING_READY) return { error: 'Vibe Studio does not run on Windows yet' };
   if (activeTurns.has(targetKey)) return { error: 'Agent is already running for this game' };
 
   const agent = (typeof requestedAgent === 'string' && VALID_AGENT_IDS.has(requestedAgent))
     ? requestedAgent
     : getDefaultAgent();
   if (!agent) {
-    return { error: 'No default agent configured. Pick an agent above or run: omarchy default agent <name>' };
+    return { error: 'No coding agent found. Install Claude Code, then try again' };
   }
 
   let cwd = VIBES_DIR;
@@ -1162,19 +979,9 @@ function startVibeTurn(targetKey, promptText, isNewGame, requestedAgent, request
   // session lookup by project directory.
   if (sess.sessionId && sess.cwd) cwd = sess.cwd;
   const fullPrompt = buildGamePrompt(targetKey, promptText, !sess.sessionId, isNewGame);
-  const warmupRecipe = agent === 'local' ? getLocalModelWarmupRecipe(requestedModel) : null;
-  const initialSpec = warmupRecipe ? null : buildAgentCommand(agent, fullPrompt, sess.sessionId, requestedModel);
-  if (!warmupRecipe && !initialSpec) {
-    if (agent === 'local') {
-      const isNetwork = typeof requestedModel === 'string' && requestedModel.includes('/');
-      return {
-        error: isNetwork
-          ? `Failed to connect to network model ${requestedModel}. Check that it is running and paired in the Agents panel.`
-          : 'Failed to configure local model. Check that a local or network model is available in the Agents panel.',
-      };
-    }
-    return { error: `Agent "${agent}" does not support streaming mode yet. Pick Antigravity, Claude Code, Codex, OpenCode, or Pi.` };
-  }
+  const spec = buildAgentCommand(agent, fullPrompt, sess.sessionId, requestedModel);
+  const program = spec && findAgent(spec.cmd);
+  if (!program) return { error: `Agent "${agent}" is not installed` };
 
   const startedAt = Date.now();
   const turn = { proc: null, game: targetKey, stopped: false };
@@ -1183,9 +990,10 @@ function startVibeTurn(targetKey, promptText, isNewGame, requestedAgent, request
   broadcast({ type: 'agent:start', game: turn.game, agent, copied, prompt: promptText });
   if (copied) broadcast({ type: 'games', games: listGames() });
 
-  const launchAgentProc = spec => {
-    const proc = spawn(spec.cmd, spec.args, { cwd, env: spec.env, detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
+  const launchAgentProc = async () => {
+    const proc = await startAgent({ cmd: program.cmd, args: [...program.args, ...spec.args], input: spec.input }, { cwd, env: spec.env });
     turn.proc = proc;
+    if (turn.stopped) stopAgent(proc);
 
     let buf = '';
     let errBuf = '';
@@ -1346,76 +1154,16 @@ function startVibeTurn(targetKey, promptText, isNewGame, requestedAgent, request
     });
   };
 
-  if (warmupRecipe) {
-    const warmLabel = `Starting local model ${warmupRecipe}`;
-    broadcast({ type: 'agent:activity', game: turn.game, id: 'warmup', label: warmLabel, state: 'running' });
-    const warmup = spawn(path.join(OMARCHY_BIN, 'omarchy-models-warmup'), [warmupRecipe], {
-      cwd,
-      env: studioChildEnv(),
-      detached: true,
-      stdio: ['ignore', 'ignore', 'pipe'],
-    });
-    turn.proc = warmup;
-    let warmErr = '';
-    let warmErrored = false;
-    warmup.stderr.on('data', chunk => {
-      warmErr += chunk.toString('utf8');
-      if (warmErr.length > 4096) warmErr = warmErr.slice(-4096);
-    });
-    warmup.on('error', err => {
-      warmErrored = true;
-      activeTurns.delete(turn.game);
-      broadcast({ type: 'agent:activity', game: turn.game, id: 'warmup', label: warmLabel, state: 'error' });
-      broadcast({ type: 'agent:error', game: turn.game, message: `Failed to start local model ${warmupRecipe}: ${err.message}` });
-    });
-    warmup.on('close', code => {
-      if (warmErrored) return;
-      if (turn.stopped) {
-        activeTurns.delete(turn.game);
-        broadcast({ type: 'agent:done', game: turn.game, stopped: true, canUndo: snapshots.has(turn.game), durationMs: Date.now() - startedAt });
-        return;
-      }
-      if (code !== 0) {
-        activeTurns.delete(turn.game);
-        broadcast({ type: 'agent:activity', game: turn.game, id: 'warmup', label: warmLabel, state: 'error' });
-        const msg = warmErr.trim().split('\n').slice(-4).join('\n') || `Local model ${warmupRecipe} failed to start (exit ${code})`;
-        broadcast({ type: 'agent:error', game: turn.game, message: msg });
-        return;
-      }
-      broadcast({ type: 'agent:activity', game: turn.game, id: 'warmup', label: warmLabel, state: 'done', durationMs: Date.now() - startedAt });
-      broadcast({ type: 'agent:status', game: turn.game, status: 'Thinking…' });
-      const spec = buildAgentCommand(agent, fullPrompt, sess.sessionId, requestedModel);
-      if (!spec) {
-        activeTurns.delete(turn.game);
-        broadcast({ type: 'agent:error', game: turn.game, message: `Failed to configure local model ${warmupRecipe}` });
-        return;
-      }
-      launchAgentProc(spec);
-    });
-  } else {
-    launchAgentProc(initialSpec);
-  }
+  launchAgentProc();
 
   return { ok: true, agent, copied };
-}
-
-function signalProcessGroup(proc, signal) {
-  if (!proc?.pid) return;
-  try {
-    process.kill(-proc.pid, signal);
-  } catch {
-    try { proc.kill(signal); } catch {}
-  }
 }
 
 function stopVibeTurn(targetKey) {
   const turn = activeTurns.get(targetKey);
   if (!turn) return false;
   turn.stopped = true;
-  signalProcessGroup(turn.proc, 'SIGTERM');
-  setTimeout(() => {
-    if (activeTurns.get(turn.game) === turn) signalProcessGroup(turn.proc, 'SIGKILL');
-  }, 1500).unref();
+  stopAgent(turn.proc);
   return true;
 }
 
@@ -1446,27 +1194,12 @@ function shutdown() {
   clearTimeout(idleTimer);
   try { vibesWatcher?.close(); } catch {}
 
-  // Stop all running agent process groups cleanly before exiting.
-  const running = [...activeTurns.values()];
-  const stopAll = running.length === 0
-    ? Promise.resolve()
-    : new Promise(resolve => {
-        let remaining = running.length;
-        const done = () => { if (--remaining <= 0) resolve(); };
-        for (const turn of running) {
-          turn.stopped = true;
-          if (!turn.proc || turn.proc.exitCode !== null || turn.proc.signalCode !== null) {
-            done();
-            continue;
-          }
-          turn.proc.once('close', done);
-          signalProcessGroup(turn.proc, 'SIGTERM');
-        }
-        setTimeout(() => {
-          for (const turn of running) signalProcessGroup(turn.proc, 'SIGKILL');
-          setTimeout(resolve, 100);
-        }, 1500).unref();
-      });
+  // Stop all running agents before exiting. One that is only starting goes with its
+  // job helper, which ends when this process does.
+  const stopAll = Promise.all([...activeTurns.values()].map(turn => {
+    turn.stopped = true;
+    return stopAgent(turn.proc);
+  }));
 
   // The runtime file goes last: until Chrome has let go of its profile, the next
   // launch has to find this server and wait. Chrome quits with its pipe in any case.
@@ -1540,7 +1273,7 @@ const shellServer = http.createServer(async (req, res) => {
       const agent = typeof body.agent === 'string' && VALID_AGENT_IDS.has(body.agent) ? body.agent : '';
       const model = typeof body.model === 'string' && MODEL_RE.test(body.model) ? body.model : '';
       const keepMode = Boolean(body.keepMode);
-      broadcast({ type: 'open', game, newGame, agent, model, keepMode, games: listGames(), agents: listAvailableAgents(agent, model) });
+      broadcast({ type: 'open', game, newGame, agent, model, keepMode, games: listGames(), agents: listAvailableAgents() });
       if (!keepMode) controlWindow('focus');   // an agent in Studio leaves the window as it is
       return sendJson(res, 200, { ok: true });
     } catch (err) {
@@ -1575,8 +1308,6 @@ const shellServer = http.createServer(async (req, res) => {
       headers['Set-Cookie'] = `vibes_session=${sessionCookie}; HttpOnly; SameSite=Strict; Path=/`;
     }
     const safeInitialAgent = VALID_AGENT_IDS.has(initialAgent) ? initialAgent : '';
-    const cachedNet = readCachedNetworkModels();
-    const bootNetwork = cachedNet ? cachedNet.data : await fetchNetworkModelsStatus();
     const bootstrap = {
       // Only issue the API token on initial one-time boot redemption; same-tab refreshes
       // recover it from origin+port-scoped sessionStorage so a stolen loopback cookie alone
@@ -1588,7 +1319,7 @@ const shellServer = http.createServer(async (req, res) => {
       initialAgent: safeInitialAgent,
       initialModel,
       agent: getDefaultAgent(),
-      agents: listAvailableAgents(safeInitialAgent, initialModel, bootNetwork),
+      agents: listAvailableAgents(),
       palette: PALETTE,
       games: listGames(),
       prefs: readPrefs(),
@@ -1650,8 +1381,7 @@ const shellServer = http.createServer(async (req, res) => {
 
   if (req.method === 'GET' && url.pathname === '/api/agents') {
     modelCache.delete('pi');
-    const network = await fetchNetworkModelsStatus();
-    return sendJson(res, 200, { agent: getDefaultAgent(), agents: listAvailableAgents('', '', network) });
+    return sendJson(res, 200, { agent: getDefaultAgent(), agents: listAvailableAgents() });
   }
 
   if (req.method === 'GET' && url.pathname === '/api/state') {
@@ -1734,11 +1464,6 @@ const shellServer = http.createServer(async (req, res) => {
     broadcast({ type: 'games', games: listGames() });
     if (result.reverted) broadcast({ type: 'reload', game, file: 'reverted to shipped', at: Date.now() });
     return sendJson(res, 200, result);
-  }
-
-  if (req.method === 'POST' && url.pathname === '/api/agents/open') {
-    execFile(path.join(OMARCHY_BIN, 'omarchy-shell'), ['omarchy.agents', 'open'], { timeout: 5000 }, () => {});
-    return sendJson(res, 200, { ok: true });
   }
 
   if (req.method === 'POST' && url.pathname === '/api/fullscreen') {

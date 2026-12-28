@@ -1,0 +1,3 @@
+#!/bin/sh
+# For Git Bash, which is the shell agents get on Windows.
+exec node "$(dirname "$0")/game-vibes.mjs" "$@"

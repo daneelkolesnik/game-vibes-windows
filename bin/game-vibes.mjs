@@ -6,6 +6,7 @@ import readline from 'node:readline/promises';
 import { parseArgs } from 'node:util';
 import { copyGame, GameError, installGame, listOwnGames, removeGame, updateGames } from '../lib/games.mjs';
 import { launch } from '../lib/launch.mjs';
+import { look } from '../lib/look.mjs';
 
 const HELP = `Game Vibes: little games to play, and to keep making
 
@@ -14,12 +15,20 @@ const HELP = `Game Vibes: little games to play, and to keep making
   game-vibes copy <game> [new-name]   Copy a game into ~/Games/vibes to keep working on it
   game-vibes remove [game]            Remove a game from ~/Games/vibes
   game-vibes update                   Update the games installed from git repositories
+  game-vibes look <file.html|url>     Screenshot a page and report its console errors, without a window
 
 Options for launch:
   --url             Print a file:// address of the games list instead of opening it
   --new             Start on a new game
   --agent <id>      Agent to select in Vibe Studio
-  --model <id>      Model to select in Vibe Studio`;
+  --model <id>      Model to select in Vibe Studio
+
+Options for look:
+  --keys <keys>     Keys to press, like "Space +900 ArrowUp ArrowLeft:400": +ms waits, :ms holds
+  --after <ms>      Wait before the screenshot (3000)
+  --theme <name>    tokyo-night or catppuccin-latte, a light theme
+  --size <WxH>      Window size (1280x720)
+  --out <file.png>  Where to save the screenshot`;
 
 async function ask(question) {
   if (!process.stdin.isTTY) return '';
@@ -62,6 +71,18 @@ const COMMANDS = {
 
   async update() {
     if (!await updateGames()) process.exitCode = 1;
+  },
+
+  async look(args) {
+    const { values, positionals } = parseArgs({
+      args,
+      allowPositionals: true,
+      options: Object.fromEntries(['keys', 'after', 'theme', 'size', 'out'].map(name => [name, { type: 'string' }])),
+    });
+    const { out, errors } = await look(positionals[0], values);
+    console.log(`screenshot: ${out}`);
+    console.log(errors.length ? `console errors:\n${errors.join('\n')}` : 'console errors: none');
+    if (errors.length) process.exitCode = 1;
   },
 };
 

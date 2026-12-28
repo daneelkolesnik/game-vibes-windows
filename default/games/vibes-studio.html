@@ -730,12 +730,11 @@
           </div>
         </div>
         <div class="new-card blank-card hidden" id="no-models-card">
-          <h2>NO MODELS</h2>
-          <div class="insert warn">Install a model first</div>
-          <p>Vibe Studio needs a local or network model, or a cloud coding agent (Antigravity, Claude Code, Codex, OpenCode, or Pi) to build and live-edit games. You can still play any existing game without one.</p>
+          <h2>NO AGENT</h2>
+          <div class="insert warn">Install Claude Code first</div>
+          <p>Vibe Studio needs a coding agent (Claude Code, Antigravity, Codex, OpenCode, or Pi) to build and live-edit games. You can still play any existing game without one.</p>
           <div class="blank-actions">
-            <button class="key candy" data-open-agents="1">Open Agents Panel</button>
-            <button class="key" data-recheck-agents="1">↻ Check again</button>
+            <button class="key candy" data-recheck-agents="1">↻ Check again</button>
           </div>
         </div>
       </div>
@@ -757,7 +756,7 @@
           <span>◆</span>
           <select id="agent-select" aria-label="Coding agent"></select>
           <select id="model-select" aria-label="Model"></select>
-          <span id="no-agent-badge" class="no-agent-badge hidden">No models available</span>
+          <span id="no-agent-badge" class="no-agent-badge hidden">No agent available</span>
         </div>
         <div class="side-actions">
           <button class="chip-btn key stop hidden" id="btn-stop" title="Stop current agent turn">■ Stop</button>
@@ -884,12 +883,11 @@
       return;
     }
     const cached = modelsByAgent.get(agent);
-    if (cached && agent !== 'local') {
+    if (cached) {
       renderModelSelect(agent, cached);
       return;
     }
-    if (cached) renderModelSelect(agent, cached);
-    else renderModelSelect(agent, null, true);
+    renderModelSelect(agent, null, true);
     try {
       const data = await api('GET', `/api/models?agent=${encodeURIComponent(agent)}`);
       const entry = { models: Array.isArray(data.models) ? data.models : [], defaultModel: data.defaultModel || '' };
@@ -984,9 +982,9 @@
     }
     const res = await refreshAgentsInFlight;
     if (notifyIfEmpty && res.ok && !AGENTS.length) {
-      showToast('No models found yet');
+      showToast('No agent found yet');
     } else if (notifyIfEmpty && !res.ok) {
-      showToast('Could not check models');
+      showToast('Could not check for agents');
     }
   }
 
@@ -1225,7 +1223,7 @@
     renderChat();
     setTimeout(() => {
       if (AGENTS.length) $('prompt-input').focus();
-      else $('no-models-card').querySelector('[data-open-agents]')?.focus();
+      else $('no-models-card').querySelector('[data-recheck-agents]')?.focus();
     }, 40);
   }
 
@@ -1467,11 +1465,10 @@
       if (!AGENTS.length) {
         log.innerHTML = `
           <div class="chat-empty">
-            <strong>Install a model first</strong>
-            Vibe Studio needs a local or network model, or a cloud coding agent (Antigravity, Claude Code, Codex, OpenCode, or Pi) to build and live-edit games. You can keep playing any game without one.
+            <strong>Install Claude Code first</strong>
+            Vibe Studio needs a coding agent (Claude Code, Antigravity, Codex, OpenCode, or Pi) to build and live-edit games. You can keep playing any game without one.
             <div class="setup-actions">
-              <button class="key candy" data-open-agents="1">Open Agents Panel</button>
-              <button class="key" data-recheck-agents="1">↻ Check again</button>
+              <button class="key candy" data-recheck-agents="1">↻ Check again</button>
             </div>
           </div>`;
         return;
@@ -1579,11 +1576,6 @@
   function handleEvent(ev) {
     if (ev.type === 'palette' && ev.palette) {
       applyPalette(ev.palette);
-      return;
-    }
-    if (ev.type === 'models:changed' && ev.agent) {
-      modelsByAgent.delete(ev.agent);
-      if (selectedAgent === ev.agent) loadModelsForAgent(ev.agent);
       return;
     }
     if (ev.type === 'games' && Array.isArray(ev.games)) {
@@ -1977,10 +1969,6 @@
   });
 
   $('studio-view').addEventListener('click', e => {
-    if (e.target.closest('[data-open-agents]')) {
-      api('POST', '/api/agents/open', {}).catch(() => {});
-      return;
-    }
     if (e.target.closest('[data-recheck-agents]')) {
       refreshAgents({ notifyIfEmpty: true });
     }

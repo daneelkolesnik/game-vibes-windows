@@ -7,6 +7,7 @@ import { pathToFileURL } from 'node:url';
 // A home of its own, with a space and non-ASCII letters in its path. Import this
 // before anything from lib/, which reads these variables as it loads.
 export const HOME = fs.mkdtempSync(path.join(os.tmpdir(), 'game vibes тест é '));
+const { USERPROFILE, LOCALAPPDATA } = process.env;
 process.env.USERPROFILE = HOME;
 process.env.LOCALAPPDATA = path.join(HOME, 'AppData', 'Local');
 process.env.GIT_CONFIG_GLOBAL = path.join(HOME, 'gitconfig');
@@ -14,6 +15,8 @@ process.env.GIT_CONFIG_GLOBAL = path.join(HOME, 'gitconfig');
 fs.writeFileSync(process.env.GIT_CONFIG_GLOBAL, '[core]\n\tautocrlf = true\n[user]\n\tname = Test\n\temail = test@example.invalid\n');
 
 export const VIBES = path.join(HOME, 'Games', 'vibes');
+// Chrome takes half a minute to start in a home without the folders Windows makes.
+export const useRealHome = () => Object.assign(process.env, { USERPROFILE, LOCALAPPDATA });
 export const cleanup = () => fs.rmSync(HOME, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
 
 export const git = (dir, ...args) => execFileSync('git', ['-C', dir, ...args], { encoding: 'utf8', stdio: ['pipe', 'pipe', 'pipe'] }).trim();
