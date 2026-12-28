@@ -11,12 +11,12 @@ Needs Node 22 or later, Git and Google Chrome, and [Claude Code](https://claude.
 There is nothing to `npm install`.
 
 ```powershell
-node bin/game-vibes.mjs                 # open Game Vibes
-node bin/game-vibes.mjs install https://github.com/lorismaz/omarchy-claim-game
-node bin/game-vibes.mjs claim           # go straight to a game
-node bin/game-vibes.mjs copy checkmate  # your own copy of a shipped game
-node bin/game-vibes.mjs update          # update the games installed from git
-node bin/game-vibes.mjs remove claim
+node bin/game-vibes.mjs                    # open Game Vibes
+node bin/game-vibes.mjs install https://github.com/daneelkolesnik/omarchy-caught-in-between-game
+node bin/game-vibes.mjs caught-in-between  # go straight to a game
+node bin/game-vibes.mjs copy checkmate     # your own copy of a shipped game
+node bin/game-vibes.mjs update             # update the games installed from git
+node bin/game-vibes.mjs remove caught-in-between
 ```
 
 Run `npm link` once to have it as `game-vibes` everywhere.
