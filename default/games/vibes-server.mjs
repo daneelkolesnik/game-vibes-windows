@@ -1,0 +1,1703 @@
+#!/usr/bin/env node
+
+// Game Vibes Studio local server: hosts the Studio shell and API on one loopback
+// port and serves games from a second loopback port so untrusted games cannot
+// access the shell's token or invoke the coding agent.
+
+import http from 'node:http';
+import fs from 'node:fs';
+import path from 'node:path';
+import crypto from 'node:crypto';
+import { execFile } from 'node:child_process';
+import { findAgent, startAgent, stopAgent } from '../../lib/agents.mjs';
+import { copyGame } from '../../lib/games.mjs';
+import { PALETTE } from '../../lib/palette.mjs';
+import { APP_DIR, HOME, RUNTIME_FILE, SHIPPED_DIR, SLUG_RE, STATE_DIR, VIBES_DIR } from '../../lib/paths.mjs';
+import { openWindow } from '../../lib/window.mjs';
+
+const STUDIO_HTML_PATH = path.join(APP_DIR, 'default', 'games', 'vibes-studio.html');
+const PREFS_FILE = path.join(STATE_DIR, 'prefs.json');
+fs.mkdirSync(STATE_DIR, { recursive: true });
+const MODEL_RE = /^[A-Za-z0-9][A-Za-z0-9._:/@-]{0,127}$/;
+const modelCache = new Map();     // agentId -> Promise<Array<{id, label}>>
+
+fs.mkdirSync(VIBES_DIR, { recursive: true });
+
+// Parse CLI flags: --open <game> --new --agent <id> --model <id> --ready-file <path> --chrome <path> --no-idle-exit
+let initialGame = '';
+let initialNew = false;
+let initialAgent = '';
+let initialModel = '';
+let readyFile = '';
+let chromePath = '';
+let noIdleExit = false;
+for (let i = 2; i < process.argv.length; i++) {
+  if (process.argv[i] === '--open' && process.argv[i + 1]) initialGame = process.argv[++i];
+  else if (process.argv[i] === '--new') initialNew = true;
+  else if (process.argv[i] === '--agent' && process.argv[i + 1]) initialAgent = process.argv[++i];
+  else if (process.argv[i] === '--model' && process.argv[i + 1]) initialModel = process.argv[++i];
+  else if (process.argv[i] === '--ready-file' && process.argv[i + 1]) readyFile = process.argv[++i];
+  else if (process.argv[i] === '--chrome' && process.argv[i + 1]) chromePath = process.argv[++i];
+  else if (process.argv[i] === '--no-idle-exit') noIdleExit = true;
+}
+if (initialGame && !SLUG_RE.test(initialGame)) initialGame = '';
+if (initialModel && !MODEL_RE.test(initialModel)) initialModel = '';
+
+// Cryptographic per-launch secrets (never exposed to the games origin).
+let bootNonce = crypto.randomBytes(32).toString('hex');
+const sessionCookie = crypto.randomBytes(32).toString('hex');
+const apiToken = crypto.randomBytes(32).toString('hex');
+const ipcToken = crypto.randomBytes(32).toString('hex');
+
+let shellPort = 0;
+let gamesPort = 0;
+let shellHost = '';
+let shellOrigin = '';
+let gamesHost = '';
+let gamesOrigin = '';
+
+// Active SSE clients, per-game agent state, multi-step Undo stacks, and watchers.
+const sseClients = new Set();
+const sessions = new Map();       // gameSlug | '__new__' -> { agent, sessionId, cwd }
+const snapshots = new Map();      // gameSlug -> Array<Map<relPath, Buffer>> (capped stack)
+const MAX_UNDO_STEPS = 10;
+const activeTurns = new Map();    // key -> { proc, game, stopped }
+let idleTimer = null;
+let shuttingDown = false;
+let vibesWatcher = null;
+let gameWindow = null;            // the Chrome window, when this server opened it
+let pageSeen = false;             // whether the Studio page has connected yet
+let knownUserGames = new Set();
+
+const MIME = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.svg': 'image/svg+xml; charset=utf-8',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.gif': 'image/gif',
+  '.json': 'application/json; charset=utf-8',
+  '.wav': 'audio/wav',
+  '.mp3': 'audio/mpeg',
+  '.ogg': 'audio/ogg',
+  '.woff2': 'font/woff2',
+};
+
+function safeEqual(a, b) {
+  if (typeof a !== 'string' || typeof b !== 'string') return false;
+  const ab = Buffer.from(a);
+  const bb = Buffer.from(b);
+  return ab.length === bb.length && crypto.timingSafeEqual(ab, bb);
+}
+
+function parseCookies(header) {
+  const out = {};
+  for (const part of String(header || '').split(';')) {
+    const idx = part.indexOf('=');
+    if (idx > 0) out[part.slice(0, idx).trim()] = part.slice(idx + 1).trim();
+  }
+  return out;
+}
+
+function readJsonBody(req, maxBytes = 256 * 1024) {
+  return new Promise((resolve, reject) => {
+    let size = 0;
+    const chunks = [];
+    req.on('data', chunk => {
+      size += chunk.length;
+      if (size > maxBytes) {
+        reject(new Error('Body too large'));
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => {
+      if (!chunks.length) return resolve({});
+      try {
+        resolve(JSON.parse(Buffer.concat(chunks).toString('utf8')));
+      } catch {
+        reject(new Error('Invalid JSON'));
+      }
+    });
+    req.on('error', reject);
+  });
+}
+
+function sendJson(res, status, data, extraHeaders = {}) {
+  const body = JSON.stringify(data);
+  res.writeHead(status, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Cache-Control': 'no-store',
+    'X-Content-Type-Options': 'nosniff',
+    ...extraHeaders,
+  });
+  res.end(body);
+}
+
+const SUPPORTED_AGENTS = [
+  { id: 'agy', label: 'Antigravity', bin: 'agy' },
+  { id: 'claude', label: 'Claude Code', bin: 'claude' },
+  { id: 'codex', label: 'Codex', bin: 'codex' },
+  { id: 'opencode', label: 'OpenCode', bin: 'opencode' },
+  { id: 'pi', label: 'Pi', bin: 'pi' },
+];
+const VALID_AGENT_IDS = new Set(SUPPORTED_AGENTS.map(a => a.id));
+
+// Environment variables Pi recognizes as provider credentials.
+const PI_PROVIDER_ENV_VARS = [
+  'ANTHROPIC_API_KEY', 'ANTHROPIC_OAUTH_TOKEN', 'CLAUDE_CODE_OAUTH_TOKEN',
+  'OPENAI_API_KEY', 'AZURE_OPENAI_API_KEY',
+  'GEMINI_API_KEY', 'GOOGLE_API_KEY',
+  'DEEPSEEK_API_KEY', 'OPENROUTER_API_KEY', 'XAI_API_KEY', 'MISTRAL_API_KEY',
+  'GROQ_API_KEY', 'CEREBRAS_API_KEY', 'FIREWORKS_API_KEY', 'TOGETHER_API_KEY',
+  'HF_TOKEN', 'COPILOT_GITHUB_TOKEN', 'OPENCODE_API_KEY',
+  'ZAI_API_KEY', 'ZAI_CODING_CN_API_KEY', 'MINIMAX_API_KEY', 'MINIMAX_CN_API_KEY',
+  'KIMI_API_KEY', 'MOONSHOT_API_KEY', 'NVIDIA_API_KEY', 'AI_GATEWAY_API_KEY',
+  'BASETEN_API_KEY', 'META_API_KEY', 'ANT_LING_API_KEY', 'RADIUS_API_KEY',
+  'TYPESAFE_API_KEY', 'QWEN_TOKEN_PLAN_TEAM_API_KEY',
+  'AWS_ACCESS_KEY_ID', 'AWS_BEARER_TOKEN_BEDROCK',
+];
+
+function getPiAgentDir() {
+  return process.env.PI_CODING_AGENT_DIR || path.join(HOME, '.pi', 'agent');
+}
+
+function hasPiConfigured() {
+  if (PI_PROVIDER_ENV_VARS.some(k => Boolean(process.env[k]?.trim()))) return true;
+  const piDir = getPiAgentDir();
+  try {
+    const auth = JSON.parse(fs.readFileSync(path.join(piDir, 'auth.json'), 'utf8'));
+    if (auth && typeof auth === 'object' && Object.values(auth).some(v =>
+      v && (typeof v === 'string' ? v.trim() : typeof v === 'object' && Object.keys(v).length > 0)
+    )) return true;
+  } catch {}
+  try {
+    const models = JSON.parse(fs.readFileSync(path.join(piDir, 'models.json'), 'utf8'));
+    if (models?.providers && typeof models.providers === 'object' && Object.keys(models.providers).length > 0) {
+      return true;
+    }
+  } catch {}
+  return false;
+}
+
+function listAvailableAgents() {
+  return SUPPORTED_AGENTS
+    .filter(a => findAgent(a.bin) && (a.id !== 'pi' || hasPiConfigured()))
+    .map(({ id, label }) => ({ id, label }));
+}
+
+function getDefaultAgent() {
+  const agents = listAvailableAgents();
+  return (agents.find(a => a.id === 'claude') || agents[0])?.id || '';
+}
+
+// Output of an agent's command, like its list of models, or '' when it fails.
+function runAgent(bin, args, timeout) {
+  const agent = findAgent(bin);
+  if (!agent) return Promise.resolve('');
+  return new Promise(resolve => {
+    execFile(agent.cmd, [...agent.args, ...args], { timeout, windowsHide: true }, (err, stdout) => resolve(err ? '' : stdout));
+  });
+}
+
+function fetchModelsForAgent(agent) {
+  if (agent === 'pi' && !hasPiConfigured()) {
+    modelCache.delete('pi');
+    return Promise.resolve([]);
+  }
+  if (modelCache.has(agent)) return modelCache.get(agent);
+
+  const task = (async () => {
+    if (agent === 'claude') {
+      return [
+        { id: 'fable', label: 'Fable' },
+        { id: 'opus', label: 'Opus' },
+        { id: 'sonnet', label: 'Sonnet' },
+        { id: 'haiku', label: 'Haiku' },
+      ];
+    }
+
+    if (agent === 'agy') {
+      const stdout = await runAgent('agy', ['models'], 8000);
+      // Group thinking-level variants ("Model (Low|Medium|High|XHigh|Max)") into
+      // one clean model entry, keeping each model's default (first non-low) variant.
+      const EFFORT_RE = /\s*\((Low|Medium|High|XHigh|Max)\)\s*$/i;
+      const byBase = new Map();
+      for (const line of stdout.split('\n')) {
+        const match = line.trim().match(/^(\S+)(?:\t+|\s{2,})(.+)$/);
+        if (!match) continue;
+        const id = match[1].trim();
+        const rawLabel = match[2].trim();
+        if (!MODEL_RE.test(id)) continue;
+        const effort = (rawLabel.match(EFFORT_RE)?.[1] || '').toLowerCase();
+        const label = rawLabel.replace(EFFORT_RE, '').trim();
+        const existing = byBase.get(label);
+        if (!existing || (existing.effort === 'low' && effort !== 'low')) {
+          byBase.set(label, { id, label, effort });
+        }
+      }
+      return [...byBase.values()].map(({ id, label }) => ({ id, label }));
+    }
+
+    if (agent === 'codex') {
+      const codexHome = process.env.CODEX_HOME || path.join(HOME, '.codex');
+      const cachePath = path.join(codexHome, 'models_cache.json');
+      try {
+        const data = JSON.parse(fs.readFileSync(cachePath, 'utf8'));
+        return (data.models || [])
+          .filter(m => {
+            const id = m.slug || m.id || '';
+            return MODEL_RE.test(id) && !id.includes('auto-review');
+          })
+          .map(m => ({ id: m.slug || m.id, label: m.display_name || m.slug || m.id }));
+      } catch {
+        return [];
+      }
+    }
+
+    if (agent === 'opencode') {
+      const stdout = await runAgent('opencode', ['models'], 5000);
+      const models = [];
+      for (const raw of stdout.split('\n')) {
+        const id = raw.trim();
+        if (MODEL_RE.test(id)) models.push({ id, label: id });
+      }
+      return models;
+    }
+
+    if (agent === 'pi') {
+      if (!hasPiConfigured()) return [];
+      const stdout = await runAgent('pi', ['--list-models'], 5000);
+      const models = [];
+      const seen = new Set();
+      let inTable = false;
+      for (const raw of stdout.split('\n')) {
+        const line = raw.trim();
+        if (!line) continue;
+        if (!inTable) {
+          if (/^provider\s+model\b/i.test(line)) inTable = true;
+          continue;
+        }
+        const cols = line.split(/\s+/);
+        if (cols.length < 2) continue;
+        const id = `${cols[0]}/${cols[1]}`;
+        if (!MODEL_RE.test(id) || seen.has(id)) continue;
+        seen.add(id);
+        models.push({ id, label: id });
+      }
+      return models;
+    }
+
+    return [];
+  })();
+
+  modelCache.set(agent, task);
+  task.then(list => { if (!list.length) modelCache.delete(agent); });
+  return task;
+}
+
+function readDefaultModelForAgent(agent, models) {
+  const matchOrFirst = want => {
+    if (want) {
+      const exact = models.find(m => m.id === want);
+      if (exact) return exact.id;
+      const lower = want.toLowerCase();
+      const loose = models.find(m => m.id.toLowerCase().includes(lower) || lower.includes(m.id.toLowerCase()));
+      if (loose) return loose.id;
+    }
+    return models[0]?.id || '';
+  };
+
+  if (agent === 'claude') {
+    const claudeDir = process.env.CLAUDE_CONFIG_DIR || path.join(HOME, '.claude');
+    try {
+      const settings = JSON.parse(fs.readFileSync(path.join(claudeDir, 'settings.json'), 'utf8'));
+      if (settings?.model) return matchOrFirst(String(settings.model));
+    } catch {}
+    return matchOrFirst('opus');
+  }
+
+  if (agent === 'codex') {
+    const codexHome = process.env.CODEX_HOME || path.join(HOME, '.codex');
+    try {
+      const toml = fs.readFileSync(path.join(codexHome, 'config.toml'), 'utf8');
+      const m = toml.match(/^\s*model\s*=\s*"([^"]+)"/m);
+      if (m?.[1]) return matchOrFirst(m[1]);
+    } catch {}
+    return matchOrFirst('');
+  }
+
+  if (agent === 'agy') {
+    try {
+      const settings = JSON.parse(fs.readFileSync(path.join(HOME, '.gemini', 'antigravity-cli', 'settings.json'), 'utf8'));
+      if (settings?.model) return matchOrFirst(String(settings.model));
+    } catch {}
+    return matchOrFirst('');
+  }
+
+  if (agent === 'pi') {
+    try {
+      const settings = JSON.parse(fs.readFileSync(path.join(getPiAgentDir(), 'settings.json'), 'utf8'));
+      const provider = settings?.defaultProvider ? String(settings.defaultProvider) : '';
+      const model = settings?.defaultModel ? String(settings.defaultModel) : '';
+      if (provider && model) return matchOrFirst(`${provider}/${model}`);
+      if (model) return matchOrFirst(model);
+    } catch {}
+    return matchOrFirst('');
+  }
+
+  return matchOrFirst('');
+}
+
+// Windows has no O_NOFOLLOW, so a link is refused by looking before opening.
+function openRegularFile(filePath) {
+  if (!fs.lstatSync(filePath).isFile()) throw new Error('Not a regular file');
+  return fs.openSync(filePath, 'r');
+}
+
+function readFilePrefix(filePath, maxBytes = 8192) {
+  let fd = null;
+  try {
+    fd = openRegularFile(filePath);
+    if (!fs.fstatSync(fd).isFile()) return null;
+    const buf = Buffer.allocUnsafe(maxBytes);
+    const n = fs.readSync(fd, buf, 0, maxBytes, 0);
+    return buf.subarray(0, n).toString('utf8');
+  } catch {
+    return null;
+  } finally {
+    if (fd !== null) { try { fs.closeSync(fd); } catch {} }
+  }
+}
+
+function isContainedDir(baseDir, slug) {
+  const dir = path.join(baseDir, slug);
+  try {
+    if (!fs.lstatSync(dir).isDirectory()) return null;
+    const baseReal = fs.realpathSync(baseDir);
+    const dirReal = fs.realpathSync(dir);
+    if (dirReal !== path.join(baseReal, slug)) return null;
+    return dirReal;
+  } catch {
+    return null;
+  }
+}
+
+function listGames() {
+  const map = new Map();
+  const shippedSet = new Set();
+  const scan = (baseDir, shipped) => {
+    let entries = [];
+    try { entries = fs.readdirSync(baseDir, { withFileTypes: true }); } catch { return; }
+    for (const entry of entries) {
+      if (!entry.isDirectory() || entry.isSymbolicLink() || !SLUG_RE.test(entry.name)) continue;
+      const dir = isContainedDir(baseDir, entry.name);
+      if (!dir) continue;
+      const html = readFilePrefix(path.join(dir, 'index.html'), 8192);
+      if (html === null) continue;
+      if (shipped) shippedSet.add(entry.name);
+      const titleMatch = html.match(/<title>([^<]*)<\/title>/i);
+      const blurbMatch = html.match(/<meta\s+name=["']description["']\s+content=["']([^"']*)["']/i);
+      const undoDepth = snapshots.get(entry.name)?.length || 0;
+      map.set(entry.name, {
+        name: entry.name,
+        title: (titleMatch?.[1] || entry.name).trim(),
+        blurb: (blurbMatch?.[1] || '').trim(),
+        icon: fs.existsSync(path.join(dir, 'icon.svg')),
+        shipped,
+        overridesShipped: !shipped && shippedSet.has(entry.name),
+        canUndo: undoDepth > 0,
+        undoDepth,
+      });
+    }
+  };
+  scan(SHIPPED_DIR, true);
+  scan(VIBES_DIR, false);
+  return [...map.values()].sort((a, b) => a.name.localeCompare(b.name));
+}
+
+function resolveGameDir(slug) {
+  if (!SLUG_RE.test(slug)) return null;
+  const userDir = isContainedDir(VIBES_DIR, slug);
+  if (userDir && readFilePrefix(path.join(userDir, 'index.html'), 1) !== null) return { dir: userDir, shipped: false };
+  const shippedDir = isContainedDir(SHIPPED_DIR, slug);
+  if (shippedDir && readFilePrefix(path.join(shippedDir, 'index.html'), 1) !== null) return { dir: shippedDir, shipped: true };
+  return null;
+}
+
+function broadcast(event) {
+  const payload = `data: ${JSON.stringify(event)}\n\n`;
+  for (const res of sseClients) {
+    try { res.write(payload); } catch { sseClients.delete(res); }
+  }
+}
+
+function snapshotGame(slug) {
+  const dir = path.join(VIBES_DIR, slug);
+  if (!fs.existsSync(dir)) return;
+  const snap = new Map();
+  const walk = (rel = '') => {
+    const abs = path.join(dir, rel);
+    for (const entry of fs.readdirSync(abs, { withFileTypes: true })) {
+      if (entry.name.startsWith('.')) continue;
+      const childRel = rel ? path.join(rel, entry.name) : entry.name;
+      const childAbs = path.join(dir, childRel);
+      if (entry.isDirectory()) walk(childRel);
+      else if (entry.isFile()) {
+        const st = fs.statSync(childAbs);
+        if (st.size <= 2 * 1024 * 1024) snap.set(childRel, fs.readFileSync(childAbs));
+      }
+    }
+  };
+  try {
+    walk();
+    const stack = snapshots.get(slug) || [];
+    stack.push(snap);
+    if (stack.length > MAX_UNDO_STEPS) stack.shift();
+    snapshots.set(slug, stack);
+  } catch {}
+}
+
+function restoreSnapshot(slug) {
+  const stack = snapshots.get(slug);
+  if (!stack || !stack.length) return false;
+  const dir = isContainedDir(VIBES_DIR, slug);
+  if (!dir) return false;
+  const snap = stack.pop();
+  if (!stack.length) snapshots.delete(slug);
+  for (const [rel, buf] of snap.entries()) {
+    const parts = rel.split(path.sep).filter(Boolean);
+    if (!parts.length || parts.some(p => p === '.' || p === '..' || p.startsWith('.'))) continue;
+    let cur = dir;
+    let safe = true;
+    for (const seg of parts.slice(0, -1)) {
+      cur = path.join(cur, seg);
+      try {
+        const st = fs.lstatSync(cur);
+        if (!st.isDirectory() || st.isSymbolicLink()) { safe = false; break; }
+      } catch {
+        fs.mkdirSync(cur, { mode: 0o755 });
+      }
+    }
+    if (!safe) continue;
+    const target = path.join(cur, parts.at(-1));
+    if (!target.startsWith(dir + path.sep)) continue;
+    const tmp = path.join(cur, `.vibes-undo-${process.pid}-${crypto.randomBytes(6).toString('hex')}`);
+    try {
+      fs.writeFileSync(tmp, buf, { flag: 'wx', mode: 0o644 });
+      fs.renameSync(tmp, target);
+    } catch {
+      try { fs.unlinkSync(tmp); } catch {}
+    }
+  }
+  return true;
+}
+
+function duplicateGame(slug, targetSlug) {
+  if (!SLUG_RE.test(slug) || !SLUG_RE.test(targetSlug)) return { error: 'Invalid game name (lowercase letters, digits, dashes only)' };
+  const resolved = resolveGameDir(slug);
+  if (!resolved) return { error: `No game called ${slug}` };
+  const dest = path.join(VIBES_DIR, targetSlug);
+  try { fs.lstatSync(dest); return { error: `A game called ${targetSlug} already exists` }; } catch {}
+  try {
+    copyGame(slug, targetSlug);
+    const destDir = isContainedDir(VIBES_DIR, targetSlug);
+    if (destDir) {
+      const indexPath = path.join(destDir, 'index.html');
+      try {
+        const html = fs.readFileSync(indexPath, 'utf8');
+        const updated = html.replace(/(\b(?:const|let|var)\s+NAME\s*=\s*)(['"`])[^'"`]*\2/, `$1'${targetSlug}'`);
+        if (updated !== html) fs.writeFileSync(indexPath, updated, 'utf8');
+      } catch {}
+    }
+    knownUserGames.add(targetSlug);
+    return { ok: true, game: targetSlug };
+  } catch (err) {
+    return { error: err.message || 'Failed to duplicate game' };
+  }
+}
+
+function deleteUserGame(slug) {
+  if (!SLUG_RE.test(slug)) return { error: 'Invalid game name' };
+  if (activeTurns.has(slug)) return { error: 'Stop the running agent before removing this game' };
+  const dir = isContainedDir(VIBES_DIR, slug);
+  if (!dir) return { error: 'Shipped games cannot be deleted' };
+  try {
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5 });
+    knownUserGames.delete(slug);
+    sessions.delete(slug);
+    snapshots.delete(slug);
+    const reverted = Boolean(isContainedDir(SHIPPED_DIR, slug));
+    return { ok: true, reverted };
+  } catch (err) {
+    return { error: err.message || 'Failed to delete game' };
+  }
+}
+
+function ensureEditableCopy(slug) {
+  const resolved = resolveGameDir(slug);
+  if (!resolved) return { error: `No game called ${slug}` };
+  if (!resolved.shipped) return { dir: resolved.dir, copied: false };
+  copyGame(slug);
+  knownUserGames.add(slug);
+  return { dir: path.join(VIBES_DIR, slug), copied: true };
+}
+
+function scanUserSlugs() {
+  const ready = new Set();
+  try {
+    for (const entry of fs.readdirSync(VIBES_DIR, { withFileTypes: true })) {
+      if (!entry.isDirectory() || entry.isSymbolicLink() || !SLUG_RE.test(entry.name)) continue;
+      if (readFilePrefix(path.join(VIBES_DIR, entry.name, 'index.html'), 1) !== null) {
+        ready.add(entry.name);
+      }
+    }
+  } catch {}
+  return ready;
+}
+
+function readPrefs() {
+  try {
+    const data = JSON.parse(fs.readFileSync(PREFS_FILE, 'utf8'));
+    return { musicMuted: Boolean(data?.musicMuted) };
+  } catch {
+    return { musicMuted: false };
+  }
+}
+
+function writePrefs(patch) {
+  const next = { ...readPrefs() };
+  if (typeof patch?.musicMuted === 'boolean') next.musicMuted = patch.musicMuted;
+  try {
+    fs.mkdirSync(path.dirname(PREFS_FILE), { recursive: true });
+    fs.writeFileSync(PREFS_FILE, JSON.stringify(next) + '\n', { mode: 0o600 });
+  } catch {}
+  return next;
+}
+
+function adoptNewGameTurn(createdSlug) {
+  if (!createdSlug || activeTurns.has(createdSlug)) return false;
+  let adopted = false;
+  const turn = activeTurns.get('__new__');
+  if (turn) {
+    activeTurns.delete('__new__');
+    turn.game = createdSlug;
+    activeTurns.set(createdSlug, turn);
+    adopted = true;
+  }
+  const sess = sessions.get('__new__');
+  if (sess && !sessions.has(createdSlug)) {
+    sessions.delete('__new__');
+    sessions.set(createdSlug, sess);
+    adopted = true;
+  }
+  return adopted;
+}
+
+function syncUserGames({ adoptNew = false } = {}) {
+  // While a New Game turn is still running, don't auto-open newly created folders
+  // mid-build (agents copy template.html / Dodge first before editing it into the
+  // real game). Defer adoption until the turn finishes.
+  if (!adoptNew && activeTurns.has('__new__')) return { added: [], adoptedFromNew: false };
+
+  const ready = scanUserSlugs();
+  const added = [...ready].filter(name => !knownUserGames.has(name));
+  knownUserGames = ready;
+
+  let adoptedFromNew = false;
+  if (added.length && (activeTurns.has('__new__') || sessions.has('__new__'))) {
+    adoptedFromNew = adoptNewGameTurn(added[0]);
+  }
+  return { added, adoptedFromNew };
+}
+
+// One recursive watcher on ~/Games/vibes handles both live hot-reload for every
+// game and discovery of newly created games (including delayed index.html writes).
+function watchVibesRoot() {
+  knownUserGames = scanUserSlugs();
+  const reloadTimers = new Map();
+  let rootDebounce = null;
+  try {
+    vibesWatcher = fs.watch(VIBES_DIR, { recursive: true, persistent: false }, (_type, filename) => {
+      const rel = String(filename || '').replace(/\\/g, '/');
+      const parts = rel.split('/').filter(Boolean);
+      const slug = parts[0];
+      const file = parts.slice(1).join('/');
+
+      if (slug && SLUG_RE.test(slug) && file && !parts.some(p => p.startsWith('.')) && file !== 'scratch.html') {
+        if (knownUserGames.has(slug)) {
+          clearTimeout(reloadTimers.get(slug));
+          reloadTimers.set(slug, setTimeout(() => {
+            reloadTimers.delete(slug);
+            broadcast({ type: 'reload', game: slug, file, at: Date.now() });
+            broadcast({ type: 'games', games: listGames() });
+          }, 180));
+        }
+      }
+
+      clearTimeout(rootDebounce);
+      rootDebounce = setTimeout(() => {
+        const { added, adoptedFromNew } = syncUserGames();
+        broadcast({ type: 'games', games: listGames(), added, ...(adoptedFromNew ? { from: '__new__' } : {}) });
+      }, 200);
+    });
+    vibesWatcher.on('error', () => {});
+  } catch {}
+}
+
+function studioChildEnv() {
+  const env = {
+    ...process.env,
+    OMARCHY_PATH: APP_DIR,   // where the omarchy-make-game skill finds three.js
+    OMARCHY_GAME_VIBES_STUDIO: '1',
+  };
+  // Windows spells it Path, and an object can hold both.
+  for (const key of Object.keys(env)) if (key.toUpperCase() === 'PATH') delete env[key];
+  env.PATH = `${path.join(APP_DIR, 'bin')}${path.delimiter}${process.env.PATH || ''}`;
+  return env;
+}
+
+// Build agent command and parse normalized streaming events across Omarchy's agents.
+function buildAgentCommand(agent, prompt, sessionId, model) {
+  const env = studioChildEnv();
+  const safeModel = (typeof model === 'string' && MODEL_RE.test(model)) ? model : '';
+
+  if (agent === 'agy') {
+    const args = ['--dangerously-skip-permissions', '--print', prompt, '--output-format', 'stream-json'];
+    if (safeModel) args.push('--model', safeModel);
+    if (sessionId) args.push('--conversation', sessionId);
+    return { cmd: 'agy', args, env, format: 'agy' };
+  }
+  if (agent === 'claude') {
+    const args = ['--permission-mode', 'auto', '--print', '--output-format', 'stream-json', '--verbose', '--include-partial-messages'];
+    if (safeModel) args.push('--model', safeModel);
+    if (sessionId) args.push('--resume', sessionId);
+    // The prompt goes in through stdin: a command line on Windows ends at 32,767 characters.
+    return { cmd: 'claude', args, input: prompt, env, format: 'claude' };
+  }
+  if (agent === 'codex') {
+    const args = ['exec', '--dangerously-bypass-approvals-and-sandbox', '--json'];
+    if (safeModel) args.push('--model', safeModel);
+    if (sessionId) args.push('resume', sessionId);
+    args.push('--', prompt);
+    return { cmd: 'codex', args, env, format: 'codex' };
+  }
+  if (agent === 'opencode') {
+    const args = ['run', '--format', 'json'];
+    if (safeModel) args.push('--model', safeModel);
+    if (sessionId) args.push('--session', sessionId);
+    args.push(prompt);
+    return { cmd: 'opencode', args, env, format: 'opencode' };
+  }
+  if (agent === 'pi') {
+    const args = ['--print', '--mode', 'json'];
+    if (sessionId) args.push('--session', sessionId);
+    if (safeModel) args.push('--model', safeModel);
+    args.push(prompt);
+    return { cmd: 'pi', args, env, format: 'pi' };
+  }
+  return null;
+}
+
+function buildGamePrompt(slug, userPrompt, isFirstTurn, isNewGame) {
+  const skillPath = path.join(APP_DIR, 'default', 'agents', 'skills', 'omarchy-make-game', 'SKILL.md');
+  if (isNewGame) {
+    if (!isFirstTurn) return userPrompt;
+    return [
+      `Create a new Game Vibes game in ${path.join(VIBES_DIR, '<slug>', 'index.html')} (and icon.svg) following ${skillPath}.`,
+      `IMPORTANT: You are running inside Game Vibes Studio. It is already open and automatically loads new games from ${VIBES_DIR} — NEVER run game-vibes launch or open any browser window.`,
+      `Share brief 1-line progress notes as you work so the player can follow along, and keep your final reply concise (1-3 sentences describing what you built and the controls).`,
+      ``,
+      `User request: ${userPrompt}`,
+    ].join('\n');
+  }
+  if (!isFirstTurn) return userPrompt;
+  return [
+    `You are live-editing the Game Vibes game "${slug}" in ${path.join(VIBES_DIR, slug)} (main file: index.html).`,
+    `Follow the omarchy-make-game conventions in ${skillPath}: keep the frame (pause/Esc/Q/theme PALETTE) intact and edit index.html in place.`,
+    `IMPORTANT: You are running inside Game Vibes Studio. The game is already open beside you and hot-reloads automatically as soon as you save — NEVER run game-vibes launch or open any browser window.`,
+    `Share brief 1-line progress notes as you work, and keep your final response short (1-3 sentences summarizing what changed).`,
+    ``,
+    `Requested change: ${userPrompt}`,
+  ].join('\n');
+}
+
+function formatToolStatus(name, input) {
+  const tool = String(name || '').toLowerCase();
+  const hasWord = re => re.test(tool);
+  const filePath = input?.file_path || input?.path || input?.target_file
+    || input?.Path || input?.TargetFile || input?.AbsolutePath || input?.file || '';
+  const base = filePath ? path.basename(String(filePath)) : '';
+  if (tool.includes('read') || tool.includes('view')) return base ? `Reading ${base}` : 'Reading files';
+  if (tool.includes('write') || tool.includes('create')) return base ? `Writing ${base}` : 'Writing file';
+  if (tool.includes('edit') || tool.includes('replace') || hasWord(/(^|[^a-z])(sed|patch)($|[^a-z])/)) {
+    return base ? `Editing ${base}` : 'Editing code';
+  }
+  if (tool.includes('bash') || tool.includes('command') || tool.includes('shell') || hasWord(/(^|[^a-z])exec($|[^a-z])/)) {
+    const cmd = String(input?.command || input?.cmd || input?.CommandLine || '').trim();
+    const summary = String(input?.toolSummary || input?.description || '').replace(/\s+/g, ' ').trim();
+    if (cmd.includes('game-vibes look')) return cmd.includes('icon.svg') ? 'Rendering icon preview' : 'Checking game in browser';
+    if (cmd.includes('cp ') && cmd.includes('template.html')) return 'Starting from template';
+    if (summary) return summary.slice(0, 48);
+    return 'Running check';
+  }
+  if (tool.includes('grep') || tool.includes('glob') || tool.includes('find') || tool.includes('search') || hasWord(/(^|[^a-z])list($|[^a-z])/)) {
+    return base ? `Inspecting ${base}` : 'Inspecting workspace';
+  }
+  if (tool === 'skill') return input?.skill ? `Loading ${String(input.skill).slice(0, 32)}` : 'Loading skill';
+  return name ? `Running ${String(name).slice(0, 28)}` : '';
+}
+
+const PARTIAL_FIELD_RE = /"(file_path|path|Path|target_file|TargetFile|AbsolutePath|command|cmd|CommandLine|description|toolSummary)"\s*:\s*"((?:[^"\\]|\\.)*)"/g;
+
+function extractPartialToolInput(raw) {
+  const out = {};
+  for (const [, key, val] of raw.matchAll(PARTIAL_FIELD_RE)) {
+    if (out[key]) continue;
+    try { out[key] = JSON.parse(`"${val}"`); } catch { out[key] = val; }
+  }
+  return out;
+}
+
+function formatToolProgress(bytes, lines) {
+  if (lines >= 5) return `${lines} lines`;
+  if (bytes >= 512) return `${(bytes / 1024).toFixed(1)} KB`;
+  return '';
+}
+
+function formatCodexFileChange(changes) {
+  if (!Array.isArray(changes) || !changes.length) return 'Updating game files';
+  const files = changes.map(c => c?.path ? path.basename(String(c.path)) : '').filter(Boolean);
+  if (files.length === 1) {
+    const kind = String(changes[0]?.kind || '').toLowerCase();
+    return `${kind === 'add' || kind === 'create' ? 'Writing' : 'Editing'} ${files[0]}`;
+  }
+  return files.length > 1 ? `Updating ${files.length} files` : 'Updating game files';
+}
+
+function parseAgentLine(format, line, ctx) {
+  let obj;
+  try { obj = JSON.parse(line); } catch {
+    if (line.trim()) ctx.emitDelta(line + '\n');
+    return;
+  }
+
+  if (format === 'agy') {
+    if (obj.conversation_id) ctx.setSession(obj.conversation_id);
+    if (obj.event === 'step_update' && obj.step_update) {
+      const s = obj.step_update;
+      if (s.conversation_id) ctx.setSession(s.conversation_id);
+      const thought = s.thought_delta || s.thinking_delta
+        || ((s.step_type === 'thinking' || s.step_type === 'thought') ? (s.text_delta || s.text || s.thought) : '');
+      if (typeof thought === 'string' && thought) ctx.emitThinking(thought);
+      if (s.step_type === 'agent_response') {
+        if (s.text_delta) {
+          if (s.step_index != null && s.step_index !== ctx.lastAgyStep) {
+            if (ctx.lastAgyStep !== -1) ctx.startText();
+            ctx.lastAgyStep = s.step_index;
+          }
+          ctx.emitDelta(s.text_delta);
+        } else if (s.state === 'DONE' && s.usage?.thinking_tokens > 0) {
+          ctx.emitStatus('Thinking…');
+        }
+      } else if (s.tool_name || s.step_type?.includes('tool')) {
+        const params = s.tool_info?.parameters || s.tool_input || s.args || {};
+        const id = s.step_index != null ? `agy-${s.step_index}` : (s.tool_name || s.step_type);
+        const status = formatToolStatus(s.tool_name || s.tool_info?.name || s.step_type, params);
+        const state = s.state === 'DONE' ? 'done' : 'running';
+        const durationMs = s.state === 'DONE' && s.duration_seconds ? Math.round(s.duration_seconds * 1000) : 0;
+        ctx.activity(id, status, { state, durationMs });
+      }
+    } else if (obj.event === 'result' && obj.result) {
+      ctx.finishActivities();
+      if (obj.result.conversation_id) ctx.setSession(obj.result.conversation_id);
+      if (obj.result.response && !ctx.sawDelta) ctx.emitDelta(obj.result.response);
+    }
+    return;
+  }
+
+  if (format === 'claude') {
+    if (obj.session_id) ctx.setSession(obj.session_id);
+    if (obj.type === 'stream_event' && obj.event) {
+      const ev = obj.event;
+      if (ev.type === 'message_start') {
+        ctx.resetMessage();
+      } else if (ev.type === 'content_block_start' && ev.content_block) {
+        const b = ev.content_block;
+        if (b.type === 'thinking') ctx.startThinking();
+        else if (b.type === 'text') ctx.startText();
+        else if (b.type === 'tool_use') ctx.startToolDraft(ev.index, b.id, b.name);
+      } else if (ev.type === 'content_block_delta' && ev.delta) {
+        const d = ev.delta;
+        if (d.type === 'thinking_delta' && d.thinking) ctx.emitThinking(d.thinking);
+        else if (d.type === 'text_delta' && d.text) ctx.emitDelta(d.text);
+        else if (d.type === 'input_json_delta' && d.partial_json) ctx.appendToolDraft(ev.index, d.partial_json);
+      }
+    } else if (obj.type === 'assistant' && Array.isArray(obj.message?.content)) {
+      for (const block of obj.message.content) {
+        if (block.type === 'thinking' && block.thinking && !ctx.sawMsgThinking) {
+          ctx.startThinking();
+          ctx.emitThinking(block.thinking);
+        } else if (block.type === 'text' && block.text && !ctx.sawMsgText) {
+          ctx.startText();
+          ctx.emitDelta(block.text);
+        } else if (block.type === 'tool_use') {
+          ctx.activity(block.id, formatToolStatus(block.name, block.input));
+        }
+      }
+      ctx.resetMessage();
+    } else if (obj.type === 'user' && Array.isArray(obj.message?.content)) {
+      for (const block of obj.message.content) {
+        if (block.type === 'tool_result' && block.tool_use_id) {
+          ctx.activity(block.tool_use_id, '', { state: block.is_error ? 'error' : 'done' });
+        }
+      }
+    } else if (obj.type === 'result') {
+      ctx.finishActivities();
+      if (obj.result && !ctx.sawDelta) ctx.emitDelta(String(obj.result));
+    }
+    return;
+  }
+
+  if (format === 'codex') {
+    if (obj.thread_id) ctx.setSession(obj.thread_id);
+    const item = obj.item;
+    if (!item) return;
+    const id = item.id || '';
+    const state = err => (obj.type === 'item.completed' ? (err ? 'error' : 'done') : 'running');
+    if (item.type === 'reasoning' && item.text) {
+      ctx.emitSnapshot('thinking', id || 'reasoning', item.text);
+    } else if (item.type === 'agent_message' && item.text) {
+      ctx.emitSnapshot('text', id || 'message', item.text);
+    } else if (item.type === 'command_execution') {
+      ctx.activity(id, formatToolStatus('bash', { command: item.command }), { state: state(item.exit_code && item.exit_code !== 0) });
+    } else if (item.type === 'file_change') {
+      ctx.activity(id, formatCodexFileChange(item.changes), { state: state(false) });
+    } else if (item.type === 'mcp_tool_call') {
+      ctx.activity(id, formatToolStatus(item.tool || 'tool', item.arguments || {}), { state: state(item.error) });
+    } else if (item.type === 'web_search') {
+      ctx.activity(id || 'web_search', 'Searching web', { state: state(false) });
+    }
+    return;
+  }
+
+  if (format === 'pi') {
+    if (obj.type === 'session' && obj.id) ctx.setSession(obj.id);
+    if (obj.type === 'message_start' && obj.message?.role === 'assistant') {
+      ctx.resetMessage();
+    } else if (obj.type === 'message_update' && obj.assistantMessageEvent) {
+      const ev = obj.assistantMessageEvent;
+      if (ev.type === 'thinking_start') ctx.startThinking();
+      else if (ev.type === 'thinking_delta' && ev.delta) ctx.emitThinking(ev.delta);
+      else if (ev.type === 'thinking_end' && ev.content && !ctx.sawMsgThinking) ctx.emitThinking(ev.content);
+      else if (ev.type === 'text_start') ctx.startText();
+      else if (ev.type === 'text_delta' && ev.delta) ctx.emitDelta(ev.delta);
+      else if (ev.type === 'text_end' && ev.content && !ctx.sawMsgText) { ctx.startText(); ctx.emitDelta(ev.content); }
+      else if (ev.type === 'toolcall_start') {
+        const tc = ev.partial?.content?.[ev.contentIndex];
+        ctx.startToolDraft(ev.contentIndex, ev.id || tc?.id, ev.toolName || ev.name || tc?.name);
+      }
+      else if (ev.type === 'toolcall_delta' && ev.delta) ctx.appendToolDraft(ev.contentIndex, ev.delta);
+      else if (ev.type === 'toolcall_end' && ev.toolCall) {
+        const tc = ev.toolCall;
+        ctx.activity(tc.id || `tool-${ev.contentIndex}`, formatToolStatus(tc.name || tc.toolName, tc.arguments || tc.args || {}));
+      }
+    } else if (obj.type === 'tool_execution_start') {
+      ctx.activity(obj.toolCallId || obj.toolName || obj.name, formatToolStatus(obj.toolName || obj.name, obj.args || obj.input));
+    } else if (obj.type === 'tool_execution_end') {
+      ctx.activity(obj.toolCallId || obj.toolName || obj.name, '', { state: obj.isError ? 'error' : 'done', durationMs: obj.durationMs || 0 });
+    } else if (obj.type === 'auto_retry_start') {
+      ctx.emitStatus(`Retrying (${obj.attempt || 1}/${obj.maxAttempts || '?'})…`);
+    } else if (obj.type === 'compaction_start') {
+      ctx.emitStatus('Compacting context…');
+    } else if (obj.type === 'message_end' && obj.message?.role === 'assistant' && Array.isArray(obj.message.content)) {
+      for (const block of obj.message.content) {
+        if (block.type === 'thinking' && block.thinking && !ctx.sawMsgThinking) ctx.emitThinking(block.thinking);
+        else if (block.type === 'text' && block.text && !ctx.sawMsgText) { ctx.startText(); ctx.emitDelta(block.text); }
+      }
+      ctx.resetMessage();
+    }
+    return;
+  }
+
+  if (format === 'opencode') {
+    if (obj.sessionID || obj.session_id || obj.session) ctx.setSession(obj.sessionID || obj.session_id || obj.session);
+    const part = obj.part;
+    if (obj.type === 'reasoning' || part?.type === 'reasoning') {
+      const thought = obj.delta || part?.text || obj.text;
+      if (typeof thought === 'string' && thought) ctx.emitThinking(thought);
+    } else if (obj.type === 'tool_use' || part?.type === 'tool') {
+      const id = part?.callID || part?.id || obj.id || '';
+      const st = part?.state || {};
+      const status = st.title || formatToolStatus(part?.tool || obj.tool || 'tool', st.input || {});
+      const state = st.status === 'error' ? 'error' : (st.status === 'completed' ? 'done' : 'running');
+      ctx.activity(id, status, { state });
+    } else if (obj.type === 'step_start' || part?.type === 'step-start') {
+      ctx.emitStatus('Thinking…');
+    } else {
+      const text = obj.delta || obj.text || part?.text || obj.message?.text;
+      if (typeof text === 'string' && text) ctx.emitDelta(text);
+    }
+  }
+}
+
+function startVibeTurn(targetKey, promptText, isNewGame, requestedAgent, requestedModel) {
+  if (activeTurns.has(targetKey)) return { error: 'Agent is already running for this game' };
+
+  const agent = (typeof requestedAgent === 'string' && VALID_AGENT_IDS.has(requestedAgent))
+    ? requestedAgent
+    : getDefaultAgent();
+  if (!agent) {
+    return { error: 'No coding agent found. Install Claude Code, then try again' };
+  }
+
+  let cwd = VIBES_DIR;
+  let copied = false;
+  if (!isNewGame) {
+    try {
+      const res = ensureEditableCopy(targetKey);
+      if (res.error) return { error: res.error };
+      cwd = res.dir;
+      copied = res.copied;
+      snapshotGame(targetKey);
+    } catch (err) {
+      return { error: `Failed to copy game: ${err.message}` };
+    }
+  }
+
+  let sess = sessions.get(targetKey) || { agent, sessionId: null, cwd: null };
+  if (sess.agent !== agent || (sess.cwd && !fs.existsSync(sess.cwd))) {
+    sess = { agent, sessionId: null, cwd: null };
+    sessions.set(targetKey, sess);
+  }
+  // Keep a resumed session in the cwd where it started (e.g. a __new__ game
+  // session adopted from ~/Games/vibes), since agents like pi and claude scope
+  // session lookup by project directory.
+  if (sess.sessionId && sess.cwd) cwd = sess.cwd;
+  const fullPrompt = buildGamePrompt(targetKey, promptText, !sess.sessionId, isNewGame);
+  const spec = buildAgentCommand(agent, fullPrompt, sess.sessionId, requestedModel);
+  const program = spec && findAgent(spec.cmd);
+  if (!program) return { error: `Agent "${agent}" is not installed` };
+
+  const startedAt = Date.now();
+  const turn = { proc: null, game: targetKey, stopped: false };
+  activeTurns.set(targetKey, turn);
+
+  broadcast({ type: 'agent:start', game: turn.game, agent, copied, prompt: promptText });
+  if (copied) broadcast({ type: 'games', games: listGames() });
+
+  const launchAgentProc = async () => {
+    const proc = await startAgent({ cmd: program.cmd, args: [...program.args, ...spec.args], input: spec.input }, { cwd, env: spec.env });
+    turn.proc = proc;
+    if (turn.stopped) stopAgent(proc);
+
+    let buf = '';
+    let errBuf = '';
+    let responseText = '';
+    let errored = false;
+    let hasThinking = false;
+    let needTextBreak = false;
+    let needThinkingBreak = false;
+    const drafts = new Map();
+    const activities = new Map();
+    const snapshotsById = new Map();
+    const ctx = {
+      sawDelta: false,
+      sawMsgText: false,
+      sawMsgThinking: false,
+      lastAgyStep: -1,
+      setSession(id) {
+        sess.sessionId = id;
+        sess.cwd = cwd;
+        sessions.set(turn.game, sess);
+      },
+      resetMessage() {
+        ctx.sawMsgText = false;
+        ctx.sawMsgThinking = false;
+        drafts.clear();
+      },
+      startThinking() {
+        if (hasThinking) needThinkingBreak = true;
+        ctx.emitStatus('Thinking…');
+      },
+      emitThinking(text) {
+        if (!text) return;
+        ctx.sawMsgThinking = true;
+        const prefix = needThinkingBreak && !text.startsWith('\n') ? '\n\n' : '';
+        needThinkingBreak = false;
+        hasThinking = true;
+        broadcast({ type: 'agent:thinking', game: turn.game, text: prefix + text });
+      },
+      startText() {
+        if (responseText) needTextBreak = true;
+      },
+      emitDelta(text) {
+        if (!text) return;
+        ctx.sawDelta = true;
+        ctx.sawMsgText = true;
+        if (needTextBreak) {
+          text = (responseText.endsWith('\n\n') ? '' : responseText.endsWith('\n') ? '\n' : '\n\n') + text;
+          needTextBreak = false;
+        }
+        responseText += text;
+        broadcast({ type: 'agent:delta', game: turn.game, text });
+      },
+      emitSnapshot(kind, id, fullText) {
+        const key = `${kind}:${id}`;
+        const prev = snapshotsById.get(key) || '';
+        if (fullText === prev) return;
+        snapshotsById.set(key, fullText);
+        const delta = fullText.startsWith(prev) ? fullText.slice(prev.length) : fullText;
+        if (kind === 'thinking') {
+          if (!prev && hasThinking) needThinkingBreak = true;
+          ctx.emitThinking(delta);
+        } else {
+          if (!prev) ctx.startText();
+          ctx.emitDelta(delta);
+        }
+      },
+      startToolDraft(index, id, name) {
+        const key = String(id || `tool-${index}`);
+        const label = formatToolStatus(name, {});
+        drafts.set(index, { id: key, name: String(name || ''), json: '', bytes: 0, lines: 0, label, lastEmit: 0 });
+        ctx.activity(key, label);
+      },
+      appendToolDraft(index, chunk) {
+        const draft = drafts.get(index);
+        if (!draft || !chunk) return;
+        draft.bytes += chunk.length;
+        draft.lines += (chunk.match(/\\n/g) || []).length;
+        let upgraded = false;
+        if (draft.json.length < 2048) {
+          draft.json += chunk.slice(0, 2048 - draft.json.length);
+          const next = formatToolStatus(draft.name, extractPartialToolInput(draft.json));
+          if (next && next !== draft.label) { draft.label = next; upgraded = true; }
+        }
+        const now = Date.now();
+        if (upgraded || now - draft.lastEmit >= 250) {
+          draft.lastEmit = now;
+          ctx.activity(draft.id, draft.label, { detail: formatToolProgress(draft.bytes, draft.lines) });
+        }
+      },
+      activity(id, label, { detail = '', state = 'running', durationMs = 0 } = {}) {
+        const key = String(id || label || '');
+        const prev = activities.get(key);
+        const nextLabel = label || prev?.label;
+        if (!key || !nextLabel) return;
+        const nextDetail = detail || prev?.detail || '';
+        if (prev && prev.label === nextLabel && prev.detail === nextDetail && prev.state === state) return;
+        const entry = { id: key, label: nextLabel, detail: nextDetail, state };
+        activities.set(key, entry);
+        broadcast({ type: 'agent:activity', game: turn.game, ...entry, ...(durationMs ? { durationMs } : {}) });
+      },
+      finishActivities() {
+        for (const entry of activities.values()) {
+          if (entry.state === 'running') ctx.activity(entry.id, '', { state: 'done' });
+        }
+      },
+      emitStatus(status) {
+        if (status) broadcast({ type: 'agent:status', game: turn.game, status });
+      },
+    };
+
+    proc.stdout.on('data', chunk => {
+      buf += chunk.toString('utf8');
+      let nl;
+      while ((nl = buf.indexOf('\n')) !== -1) {
+        const line = buf.slice(0, nl).trim();
+        buf = buf.slice(nl + 1);
+        if (line) parseAgentLine(spec.format, line, ctx);
+      }
+    });
+
+    proc.stderr.on('data', chunk => {
+      errBuf += chunk.toString('utf8');
+      if (errBuf.length > 8192) errBuf = errBuf.slice(-8192);
+    });
+
+    proc.on('error', err => {
+      errored = true;
+      activeTurns.delete(turn.game);
+      broadcast({ type: 'agent:error', game: turn.game, message: `Failed to start ${spec.cmd}: ${err.message}` });
+    });
+
+    proc.on('close', code => {
+      if (errored) return;
+      if (buf.trim()) parseAgentLine(spec.format, buf.trim(), ctx);
+      ctx.finishActivities();
+
+      // Re-scan before finishing so a newly created game is adopted and opened
+      // once the agent finishes building it (never prematurely on template copy).
+      const prevKey = turn.game;
+      const { added, adoptedFromNew } = syncUserGames({ adoptNew: true });
+      const finalKey = turn.game;
+      const renamedFrom = adoptedFromNew && prevKey === '__new__' && finalKey !== '__new__' ? '__new__' : '';
+      activeTurns.delete(finalKey);
+      if (sess.sessionId) sessions.set(finalKey, sess);
+
+      const games = listGames();
+      broadcast({ type: 'games', games, added, ...(renamedFrom ? { from: renamedFrom } : {}) });
+
+      const undoDepth = snapshots.get(finalKey)?.length || 0;
+      if (turn.stopped) {
+        broadcast({ type: 'agent:done', game: finalKey, ...(renamedFrom ? { from: renamedFrom } : {}), stopped: true, canUndo: undoDepth > 0, undoDepth, durationMs: Date.now() - startedAt });
+      } else if (code !== 0 && !responseText.trim()) {
+        const msg = errBuf.trim().split('\n').slice(-4).join('\n') || `${spec.cmd} exited with code ${code}`;
+        broadcast({ type: 'agent:error', game: finalKey, ...(renamedFrom ? { from: renamedFrom } : {}), message: msg });
+      } else {
+        broadcast({ type: 'agent:done', game: finalKey, ...(renamedFrom ? { from: renamedFrom } : {}), stopped: false, canUndo: undoDepth > 0, undoDepth, durationMs: Date.now() - startedAt });
+      }
+    });
+  };
+
+  launchAgentProc();
+
+  return { ok: true, agent, copied };
+}
+
+function stopVibeTurn(targetKey) {
+  const turn = activeTurns.get(targetKey);
+  if (!turn) return false;
+  turn.stopped = true;
+  stopAgent(turn.proc);
+  return true;
+}
+
+// Window control, for the window this server opened. Losing it must not take the
+// games down, so a failure is only logged.
+async function controlWindow(action) {
+  try { await gameWindow?.[action](); } catch (err) { console.error(`Window ${action}: ${err.message}`); }
+}
+
+function cleanupRuntimeFile() {
+  try {
+    const raw = fs.readFileSync(RUNTIME_FILE, 'utf8');
+    if (JSON.parse(raw).pid === process.pid) fs.unlinkSync(RUNTIME_FILE);
+  } catch {}
+}
+
+function armIdleExit(delayMs) {
+  if (noIdleExit) return;
+  clearTimeout(idleTimer);
+  idleTimer = setTimeout(() => {
+    if (sseClients.size === 0) shutdown();
+  }, delayMs);
+}
+
+function shutdown() {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  clearTimeout(idleTimer);
+  try { vibesWatcher?.close(); } catch {}
+
+  // Stop all running agents before exiting. One that is only starting goes with its
+  // job helper, which ends when this process does.
+  const stopAll = Promise.all([...activeTurns.values()].map(turn => {
+    turn.stopped = true;
+    return stopAgent(turn.proc);
+  }));
+
+  // The runtime file goes last: until Chrome has let go of its profile, the next
+  // launch has to find this server and wait. Chrome quits with its pipe in any case.
+  const closed = Promise.race([controlWindow('close'), new Promise(resolve => setTimeout(resolve, 3000))]);
+  Promise.all([stopAll, closed]).then(() => {
+    cleanupRuntimeFile();
+    process.exit(0);
+  });
+}
+
+process.on('SIGINT', shutdown);
+process.on('SIGTERM', shutdown);
+
+// ---- Shell + API server (strictly isolated from the games origin) ----------
+function verifyShellSecurity(req, { requireToken = true, requireOrigin = false } = {}) {
+  const fetchSite = req.headers['sec-fetch-site'];
+  if (fetchSite && fetchSite !== 'same-origin' && fetchSite !== 'none') return 'Cross-site request blocked';
+  if (requireOrigin) {
+    const origin = req.headers.origin;
+    if (!origin || origin !== shellOrigin) return 'Invalid Origin';
+  }
+  const cookies = parseCookies(req.headers.cookie);
+  if (!safeEqual(cookies.vibes_session || '', sessionCookie)) return 'Missing session';
+  if (requireToken) {
+    const tok = req.headers['x-vibes-token'];
+    if (!safeEqual(typeof tok === 'string' ? tok : '', apiToken)) return 'Invalid token';
+  }
+  return null;
+}
+
+function parseRequestUrl(req, origin) {
+  try { return new URL(req.url, origin); } catch { return null; }
+}
+
+const shellServer = http.createServer(async (req, res) => {
+  if (req.headers.host !== shellHost) {
+    res.writeHead(403, { 'Content-Type': 'text/plain' });
+    return res.end('Forbidden');
+  }
+
+  const url = parseRequestUrl(req, shellOrigin);
+  if (!url) {
+    res.writeHead(400, { 'Content-Type': 'text/plain' });
+    return res.end('Bad Request');
+  }
+
+  if (req.method === 'GET' && url.pathname === '/favicon.ico') {
+    res.writeHead(204, { 'Cache-Control': 'public, max-age=86400' });
+    return res.end();
+  }
+
+  // Local CLI IPC (single-instance focus / switch game), authorized by mode-0600 ipcToken.
+  if (req.method === 'POST' && url.pathname === '/ipc/open') {
+    const tok = req.headers['x-vibes-ipc'];
+    if (!safeEqual(typeof tok === 'string' ? tok : '', ipcToken)) {
+      return sendJson(res, 403, { error: 'Forbidden' });
+    }
+    // Reject handoff if no Studio page is connected (e.g. during post-close grace period)
+    // so the launcher starts a fresh window instead of dropping the request.
+    // A page that is still loading, or reloading, is given the time to connect.
+    const patience = Date.now() + (pageSeen ? 1000 : 10000);
+    while (!shuttingDown && sseClients.size === 0 && Date.now() < patience) await new Promise(r => setTimeout(r, 50));
+    if (shuttingDown || sseClients.size === 0) {
+      setTimeout(shutdown, 40);
+      return sendJson(res, 409, { error: 'No active Studio window' });
+    }
+    try {
+      const body = await readJsonBody(req);
+      const game = typeof body.game === 'string' && SLUG_RE.test(body.game) ? body.game : '';
+      const newGame = Boolean(body.newGame);
+      const agent = typeof body.agent === 'string' && VALID_AGENT_IDS.has(body.agent) ? body.agent : '';
+      const model = typeof body.model === 'string' && MODEL_RE.test(body.model) ? body.model : '';
+      const keepMode = Boolean(body.keepMode);
+      broadcast({ type: 'open', game, newGame, agent, model, keepMode, games: listGames(), agents: listAvailableAgents() });
+      if (!keepMode) controlWindow('focus');   // an agent in Studio leaves the window as it is
+      return sendJson(res, 200, { ok: true });
+    } catch (err) {
+      return sendJson(res, 400, { error: err.message });
+    }
+  }
+
+  // Main Studio shell entry point: requires one-time boot nonce or active HttpOnly session cookie.
+  if (req.method === 'GET' && url.pathname === '/game-vibes') {
+    const fetchSite = req.headers['sec-fetch-site'];
+    if (fetchSite && fetchSite !== 'none' && fetchSite !== 'same-origin') {
+      res.writeHead(403, { 'Content-Type': 'text/plain' });
+      return res.end('Forbidden');
+    }
+    const givenBoot = url.searchParams.get('boot') || '';
+    const cookies = parseCookies(req.headers.cookie);
+    const hasCookie = safeEqual(cookies.vibes_session || '', sessionCookie);
+    const hasBoot = bootNonce && safeEqual(givenBoot, bootNonce);
+    if (!hasBoot && !hasCookie) {
+      res.writeHead(403, { 'Content-Type': 'text/plain' });
+      return res.end('Forbidden: launch Game Vibes through game-vibes');
+    }
+    const headers = {
+      'Content-Type': 'text/html; charset=utf-8',
+      'Cache-Control': 'no-store',
+      'X-Frame-Options': 'DENY',
+      'X-Content-Type-Options': 'nosniff',
+      'Content-Security-Policy': `default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-src ${gamesOrigin}; connect-src 'self';`,
+    };
+    if (hasBoot) {
+      bootNonce = '';  // single-use
+      headers['Set-Cookie'] = `vibes_session=${sessionCookie}; HttpOnly; SameSite=Strict; Path=/`;
+    }
+    const safeInitialAgent = VALID_AGENT_IDS.has(initialAgent) ? initialAgent : '';
+    const bootstrap = {
+      // Only issue the API token on initial one-time boot redemption; same-tab refreshes
+      // recover it from origin+port-scoped sessionStorage so a stolen loopback cookie alone
+      // cannot mint API credentials.
+      token: hasBoot ? apiToken : '',
+      gamesOrigin,
+      initialGame,
+      initialNew,
+      initialAgent: safeInitialAgent,
+      initialModel,
+      agent: getDefaultAgent(),
+      agents: listAvailableAgents(),
+      palette: PALETTE,
+      games: listGames(),
+      prefs: readPrefs(),
+    };
+    const payload = JSON.stringify(bootstrap).replace(/</g, '\\u003c');
+    const html = fs.readFileSync(STUDIO_HTML_PATH, 'utf8')
+      .replace('/*BOOTSTRAP*/null', () => payload);
+    res.writeHead(200, headers);
+    return res.end(html);
+  }
+
+  // Sandboxed SVG icons for the Studio launcher / top bar.
+  const iconMatch = req.method === 'GET' && url.pathname.match(/^\/icons\/([a-z0-9][a-z0-9-]*)\.svg$/);
+  if (iconMatch) {
+    const err = verifyShellSecurity(req, { requireToken: false });
+    if (err) return sendJson(res, 403, { error: err });
+    const resolved = resolveGameDir(iconMatch[1]);
+    if (!resolved) { res.writeHead(404); return res.end(); }
+    const svgPath = path.join(resolved.dir, 'icon.svg');
+    let fd;
+    try {
+      fd = openRegularFile(svgPath);
+      if (!fs.fstatSync(fd).isFile()) { fs.closeSync(fd); res.writeHead(404); return res.end(); }
+    } catch {
+      res.writeHead(404); return res.end();
+    }
+    res.writeHead(200, {
+      'Content-Type': 'image/svg+xml; charset=utf-8',
+      'Cache-Control': 'no-store',
+      'Content-Security-Policy': "sandbox",
+      'X-Content-Type-Options': 'nosniff',
+    });
+    return fs.createReadStream(null, { fd, autoClose: true }).pipe(res);
+  }
+
+  // All /api/* endpoints require session cookie + X-Vibes-Token, and mutating requests require Origin.
+  if (url.pathname.startsWith('/api/')) {
+    const err = verifyShellSecurity(req, { requireToken: true, requireOrigin: req.method !== 'GET' });
+    if (err) return sendJson(res, 403, { error: err });
+  }
+
+  // Authenticated SSE stream (consumed via fetch() so X-Vibes-Token is enforced!).
+  if (req.method === 'GET' && url.pathname === '/api/events') {
+    res.writeHead(200, {
+      'Content-Type': 'text/event-stream; charset=utf-8',
+      'Cache-Control': 'no-store',
+      'Connection': 'keep-alive',
+    });
+    res.write(': connected\n\n');
+    sseClients.add(res);
+    pageSeen = true;
+    clearTimeout(idleTimer);
+    req.on('close', () => {
+      sseClients.delete(res);
+      if (sseClients.size === 0) armIdleExit(4000);
+    });
+    return;
+  }
+
+  if (req.method === 'GET' && url.pathname === '/api/agents') {
+    modelCache.delete('pi');
+    return sendJson(res, 200, { agent: getDefaultAgent(), agents: listAvailableAgents() });
+  }
+
+  if (req.method === 'GET' && url.pathname === '/api/state') {
+    return sendJson(res, 200, {
+      games: listGames(),
+      palette: PALETTE,
+      agent: getDefaultAgent(),
+      agents: listAvailableAgents(),
+      gamesOrigin,
+    });
+  }
+
+  if (req.method === 'GET' && url.pathname === '/api/models') {
+    const agent = url.searchParams.get('agent') || getDefaultAgent();
+    if (!VALID_AGENT_IDS.has(agent)) return sendJson(res, 200, { agent, models: [], defaultModel: '' });
+    const models = await fetchModelsForAgent(agent);
+    const defaultModel = readDefaultModelForAgent(agent, models);
+    return sendJson(res, 200, { agent, models: models.map(({ id, label }) => ({ id, label })), defaultModel });
+  }
+
+  if (req.method === 'POST' && url.pathname === '/api/prefs') {
+    const body = await readJsonBody(req).catch(() => ({}));
+    return sendJson(res, 200, { ok: true, prefs: writePrefs(body) });
+  }
+
+  if (req.method === 'POST' && url.pathname === '/api/vibe') {
+    let body;
+    try { body = await readJsonBody(req); } catch (e) { return sendJson(res, 400, { error: e.message }); }
+    const prompt = typeof body.prompt === 'string' ? body.prompt.trim() : '';
+    const isNewGame = Boolean(body.newGame);
+    const game = isNewGame ? '__new__' : (typeof body.game === 'string' ? body.game : '');
+    const requestedAgent = typeof body.agent === 'string' ? body.agent : '';
+    const requestedModel = typeof body.model === 'string' ? body.model : '';
+    if (!prompt) return sendJson(res, 400, { error: 'Prompt is required' });
+    if (!isNewGame && !SLUG_RE.test(game)) return sendJson(res, 400, { error: 'Invalid game name' });
+    const result = startVibeTurn(game, prompt, isNewGame, requestedAgent, requestedModel);
+    return sendJson(res, result.error ? 400 : 200, result);
+  }
+
+  if (req.method === 'POST' && url.pathname === '/api/vibe/stop') {
+    const body = await readJsonBody(req).catch(() => ({}));
+    const key = body.newGame ? '__new__' : (typeof body.game === 'string' ? body.game : '');
+    return sendJson(res, 200, { stopped: stopVibeTurn(key) });
+  }
+
+  if (req.method === 'POST' && url.pathname === '/api/vibe/reset') {
+    const body = await readJsonBody(req).catch(() => ({}));
+    const key = body.newGame ? '__new__' : (typeof body.game === 'string' ? body.game : '');
+    sessions.delete(key);
+    return sendJson(res, 200, { ok: true });
+  }
+
+  if (req.method === 'POST' && url.pathname === '/api/vibe/undo') {
+    const body = await readJsonBody(req).catch(() => ({}));
+    const game = typeof body.game === 'string' && SLUG_RE.test(body.game) ? body.game : '';
+    if (!game) return sendJson(res, 400, { error: 'Invalid game' });
+    const ok = restoreSnapshot(game);
+    if (ok) {
+      broadcast({ type: 'reload', game, file: 'index.html (restored)', at: Date.now() });
+      broadcast({ type: 'games', games: listGames() });
+    }
+    return sendJson(res, ok ? 200 : 404, { ok, undoDepth: snapshots.get(game)?.length || 0 });
+  }
+
+  if (req.method === 'POST' && url.pathname === '/api/game/duplicate') {
+    const body = await readJsonBody(req).catch(() => ({}));
+    const game = typeof body.game === 'string' ? body.game.trim() : '';
+    const name = typeof body.name === 'string' ? body.name.trim() : '';
+    const result = duplicateGame(game, name);
+    if (result.error) return sendJson(res, 400, result);
+    broadcast({ type: 'games', games: listGames() });
+    return sendJson(res, 200, result);
+  }
+
+  if (req.method === 'POST' && url.pathname === '/api/game/delete') {
+    const body = await readJsonBody(req).catch(() => ({}));
+    const game = typeof body.game === 'string' ? body.game.trim() : '';
+    const result = deleteUserGame(game);
+    if (result.error) return sendJson(res, 400, result);
+    broadcast({ type: 'games', games: listGames() });
+    if (result.reverted) broadcast({ type: 'reload', game, file: 'reverted to shipped', at: Date.now() });
+    return sendJson(res, 200, result);
+  }
+
+  if (req.method === 'POST' && url.pathname === '/api/fullscreen') {
+    controlWindow('toggleFullscreen');
+    return sendJson(res, 200, { ok: true });
+  }
+
+  if (req.method === 'POST' && url.pathname === '/api/quit') {
+    sendJson(res, 200, { ok: true });
+    setTimeout(shutdown, 40);
+    return;
+  }
+
+  res.writeHead(404, { 'Content-Type': 'text/plain' });
+  res.end('Not found');
+});
+
+// ---- Games origin server (strictly cross-origin from Shell/API) ------------
+function buildGameBridgeScript() {
+  return `<script>
+(function () {
+  var PARENT_ORIGIN = ${JSON.stringify(shellOrigin)};
+  if (window.parent === window) return;
+  try { history.pushState({ vibesBridge: 1 }, '', location.href); } catch (e) {}
+  var post = function (msg) { try { window.parent.postMessage(msg, PARENT_ORIGIN); } catch (e) {} };
+  history.back = function () { post({ type: 'vibes:leave' }); };
+  window.addEventListener('popstate', function () { post({ type: 'vibes:leave' }); });
+  var bridgeHeld = new Set();
+  window.addEventListener('keydown', function (e) { if (e.code) bridgeHeld.add(e.code); }, true);
+  window.addEventListener('keyup', function (e) { if (e.code) bridgeHeld.delete(e.code); }, true);
+  window.addEventListener('blur', function (e) {
+    bridgeHeld.forEach(function (code) {
+      window.dispatchEvent(new KeyboardEvent('keyup', { code: code, bubbles: true }));
+    });
+    bridgeHeld.clear();
+    e.stopImmediatePropagation();
+  }, true);
+  var addPauseHint = function () {
+    var pausedBox = document.querySelector('#paused > div');
+    if (!pausedBox || pausedBox.querySelector('.vibes-studio-hint')) return;
+    var style = document.createElement('style');
+    style.textContent = '#paused > div p { pointer-events: auto; cursor: pointer; padding: 3px 10px; border-radius: 2px; transition: background 80ms; } #paused > div p:hover { background: color-mix(in srgb, var(--accent, #7aa2f7) 18%, transparent); }';
+    document.head.appendChild(style);
+    var firstLine = pausedBox.querySelector('p:not(.leave)');
+    if (firstLine) {
+      firstLine.addEventListener('click', function (e) {
+        e.stopPropagation();
+        window.dispatchEvent(new KeyboardEvent('keydown', { code: 'Escape', key: 'Escape', bubbles: true }));
+      });
+    }
+    var leaveLine = pausedBox.querySelector('.leave');
+    if (leaveLine) {
+      leaveLine.addEventListener('click', function (e) {
+        e.stopPropagation();
+        post({ type: 'vibes:leave' });
+      });
+    }
+    var p = document.createElement('p');
+    p.className = 'vibes-studio-hint';
+    p.innerHTML = 'Press <span class="key">V</span> to open Vibe Studio';
+    p.addEventListener('click', function (e) {
+      e.stopPropagation();
+      post({ type: 'vibes:vibe' });
+    });
+    pausedBox.appendChild(p);
+  };
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', addPauseHint);
+  else addPauseHint();
+  window.addEventListener('keydown', function (e) {
+    if (e.altKey && !e.ctrlKey && !e.metaKey && e.code === 'KeyV') { e.preventDefault(); post({ type: 'vibes:toggle-vibe' }); return; }
+    if (e.altKey && !e.ctrlKey && !e.metaKey && e.code === 'KeyF') { e.preventDefault(); post({ type: 'vibes:fullscreen' }); return; }
+    var onScreen = !!document.querySelector('#title.show, #paused.show, #over.show');
+    if (!onScreen || e.ctrlKey || e.metaKey || e.altKey) return;
+    if (e.code === 'KeyV') { e.preventDefault(); post({ type: 'vibes:vibe' }); }
+    else if (e.code === 'KeyR') { e.preventDefault(); post({ type: 'vibes:reload' }); }
+    else if (e.code === 'KeyF') { e.preventDefault(); post({ type: 'vibes:fullscreen' }); }
+  }, true);
+  window.addEventListener('error', function (e) {
+    post({ type: 'vibes:error', message: e.message || String(e.error || 'Runtime error'), line: e.lineno || 0 });
+  });
+  window.addEventListener('unhandledrejection', function (e) {
+    post({ type: 'vibes:error', message: String(e.reason?.message || e.reason || 'Unhandled promise rejection'), line: 0 });
+  });
+  window.addEventListener('message', function (e) {
+    if (e.origin !== PARENT_ORIGIN || !e.data) return;
+    if (e.data.type === 'vibes:palette' && e.data.palette) {
+      for (var k in e.data.palette) document.documentElement.style.setProperty('--' + k, e.data.palette[k]);
+      try { window.dispatchEvent(new CustomEvent('vibes:palette', { detail: e.data.palette })); } catch (err) {}
+    }
+  });
+})();
+</script>`;
+}
+
+const gamesServer = http.createServer((req, res) => {
+  if (req.method !== 'GET' || req.headers.host !== gamesHost) {
+    res.writeHead(403, { 'Content-Type': 'text/plain' });
+    return res.end('Forbidden');
+  }
+
+  const url = parseRequestUrl(req, gamesOrigin);
+  if (!url) {
+    res.writeHead(400, { 'Content-Type': 'text/plain' });
+    return res.end('Bad Request');
+  }
+  if (url.pathname === '/three.min.js') {
+    const file = path.join(SHIPPED_DIR, 'three.min.js');
+    if (!fs.existsSync(file)) { res.writeHead(404); return res.end(); }
+    res.writeHead(200, { 'Content-Type': MIME['.js'], 'Cache-Control': 'public, max-age=3600' });
+    return fs.createReadStream(file).pipe(res);
+  }
+
+  const parts = url.pathname.replace(/^\/+/, '').split('/');
+  const slug = parts[0];
+  const rel = parts.slice(1).join('/') || 'index.html';
+  const resolved = resolveGameDir(slug);
+  if (!resolved) { res.writeHead(404); return res.end('Game not found'); }
+
+  let decodedRel;
+  try { decodedRel = decodeURIComponent(rel); } catch {
+    res.writeHead(400); return res.end('Bad path');
+  }
+  // On Windows a backslash separates folders too, and a colon names a drive or a stream.
+  if (/[\\:]/.test(decodedRel)) { res.writeHead(403); return res.end('Forbidden'); }
+  const relParts = decodedRel.split('/');
+  if (!relParts.length || relParts.some(seg => !seg || seg === '.' || seg === '..' || seg.startsWith('.'))) {
+    res.writeHead(403); return res.end('Forbidden');
+  }
+
+  const target = path.resolve(resolved.dir, decodedRel);
+  const baseReal = fs.realpathSync(resolved.dir);
+  if (target !== resolved.dir && !target.startsWith(resolved.dir + path.sep)) {
+    res.writeHead(403); return res.end('Forbidden');
+  }
+  let targetReal;
+  try { targetReal = fs.realpathSync(target); } catch {
+    res.writeHead(404); return res.end('Not found');
+  }
+  if (targetReal !== baseReal && !targetReal.startsWith(baseReal + path.sep)) {
+    res.writeHead(403); return res.end('Forbidden');
+  }
+
+  const ext = path.extname(targetReal).toLowerCase();
+  const mime = MIME[ext];
+  if (!mime) {
+    res.writeHead(403); return res.end('Forbidden');
+  }
+
+  let fd;
+  try {
+    fd = openRegularFile(targetReal);
+    if (!fs.fstatSync(fd).isFile()) {
+      fs.closeSync(fd);
+      res.writeHead(404); return res.end('Not found');
+    }
+  } catch {
+    res.writeHead(404); return res.end('Not found');
+  }
+
+  if (decodedRel === 'index.html') {
+    let html;
+    try {
+      const st = fs.fstatSync(fd);
+      if (st.size > 16 * 1024 * 1024) { res.writeHead(413); return res.end('File too large'); }
+      html = fs.readFileSync(fd, 'utf8');
+    } finally {
+      try { fs.closeSync(fd); } catch {}
+    }
+    const bridge = buildGameBridgeScript();
+    if (/<head[^>]*>/i.test(html)) html = html.replace(/<head[^>]*>/i, m => `${m}\n${bridge}`);
+    else html = `${bridge}\n${html}`;
+    res.writeHead(200, {
+      'Content-Type': MIME['.html'],
+      'Cache-Control': 'no-store',
+      'X-Content-Type-Options': 'nosniff',
+    });
+    return res.end(html);
+  }
+
+  res.writeHead(200, {
+    'Content-Type': mime,
+    'Cache-Control': 'no-store',
+    'X-Content-Type-Options': 'nosniff',
+  });
+  fs.createReadStream(null, { fd, autoClose: true }).pipe(res);
+});
+
+// Start shellServer on a fresh ephemeral port on 127.0.0.1, and prefer a deterministic
+// port (47322) on 127.0.0.2 for the static games origin so per-game localStorage saves
+// persist across restarts while keeping cookies strictly host-isolated from 127.0.0.1.
+const PREFERRED_GAMES_PORT = 47322;
+const GAMES_BIND_HOST = '127.0.0.2';
+await new Promise(resolve => shellServer.listen(0, '127.0.0.1', resolve));
+await new Promise((resolve, reject) => {
+  const onErr = err => {
+    // EACCES: Windows sets ranges of ports aside, for Hyper-V among others.
+    if (err.code === 'EADDRINUSE' || err.code === 'EACCES') {
+      gamesServer.listen(0, GAMES_BIND_HOST, resolve);
+    } else {
+      reject(err);
+    }
+  };
+  gamesServer.once('error', onErr);
+  gamesServer.listen(PREFERRED_GAMES_PORT, GAMES_BIND_HOST, () => {
+    gamesServer.off('error', onErr);
+    resolve();
+  });
+});
+
+shellPort = shellServer.address().port;
+gamesPort = gamesServer.address().port;
+shellHost = `127.0.0.1:${shellPort}`;
+shellOrigin = `http://${shellHost}`;
+gamesHost = `${GAMES_BIND_HOST}:${gamesPort}`;
+gamesOrigin = `http://${gamesHost}`;
+setTimeout(() => { bootNonce = ''; }, 15000).unref();
+armIdleExit(30000);
+
+watchVibesRoot();
+
+// Write mode-0600 runtime descriptor atomically via exclusive staging file.
+const runtimeTmp = `${RUNTIME_FILE}.${process.pid}.${crypto.randomBytes(6).toString('hex')}`;
+fs.writeFileSync(runtimeTmp, JSON.stringify({
+  pid: process.pid,
+  shellPort,
+  ipcToken,
+}), { flag: 'wx', mode: 0o600 });
+fs.renameSync(runtimeTmp, RUNTIME_FILE);
+
+const bootUrl = `${shellOrigin}/game-vibes?boot=${bootNonce}`;
+const readyLine = JSON.stringify({ bootUrl, shellOrigin, gamesOrigin, pid: process.pid }) + '\n';
+if (readyFile === '-' || readyFile === '/dev/stdout') {
+  process.stdout.write(readyLine);
+} else if (readyFile) {
+  try { fs.writeFileSync(readyFile, readyLine); } catch {}
+}
+if (chromePath) gameWindow = openWindow(chromePath, bootUrl);
